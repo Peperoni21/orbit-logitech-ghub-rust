@@ -1,0 +1,412 @@
+use crate::{audio, headset, mouse, tray::Tray, Battery, Res};
+mod reconnect;
+pub use reconnect::Preferences;
+use serde::{Deserialize, Serialize};
+use std::{
+    path::PathBuf,
+    sync::{mpsc, Arc, Mutex},
+    thread,
+    time::Duration,
+};
+
+#[derive(Debug, Clone)]
+pub struct Live {
+    pub mouse: Res<mouse::Mouse>,
+    pub headset: Res<headset::Headset>,
+    pub audio: audio::Audio,
+}
+impl Live {
+    pub fn read() -> Self {
+        let audio = audio::read();
+        let headset = headset::read();
+        let mouse = mouse::read();
+        Self {
+            audio,
+            headset,
+            mouse,
+        }
+    }
+    pub fn values(&self) -> Draft {
+        Draft {
+            mouse: self.mouse.as_ref().ok().map(|m| m.settings),
+            audio: self.audio,
+            hardware: self
+                .headset
+                .as_ref()
+                .map(|h| h.settings)
+                .unwrap_or_default(),
+        }
+    }
+    pub fn tip(&self) -> String {
+        let pct = |b: Option<Battery>| {
+            b.map(|b| format!("{}%{}", b.pct, if b.charging { " +" } else { "" }))
+                .unwrap_or("нет связи".into())
+        };
+        format!(
+            "Orbit\nSUPERLIGHT 2    {}\nPRO X 2    {}",
+            pct(self.mouse.as_ref().ok().and_then(|m| m.battery)),
+            pct(self.headset.as_ref().ok().map(|h| h.battery))
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Draft {
+    pub mouse: Option<mouse::Settings>,
+    pub audio: audio::Audio,
+    pub hardware: headset::Settings,
+}
+fn changed<T: Copy + PartialEq>(old: Option<T>, new: Option<T>) -> Option<T> {
+    new.filter(|n| old.is_some_and(|o| o != *n))
+}
+impl Draft {
+    pub fn sound_changes(self, live: Self) -> Self {
+        let a = self.hardware;
+        let b = live.hardware;
+        Self {
+            mouse: None,
+            audio: audio::Audio {
+                mic: changed(live.audio.mic, self.audio.mic),
+                output: changed(live.audio.output, self.audio.output),
+            },
+            hardware: headset::Settings {
+                sleep: changed(b.sleep, a.sleep),
+                tone: changed(b.tone, a.tone),
+                noise: changed(b.noise, a.noise),
+                eq: changed(b.eq, a.eq),
+            },
+        }
+    }
+    pub fn overlay(&mut self, other: Self) {
+        fn take<T: Copy>(target: &mut Option<T>, source: Option<T>) {
+            if source.is_some() && target.is_some() {
+                *target = source
+            }
+        }
+        take(&mut self.mouse, other.mouse);
+        take(&mut self.audio.output, other.audio.output);
+        take(&mut self.audio.mic, other.audio.mic);
+        take(&mut self.hardware.sleep, other.hardware.sleep);
+        take(&mut self.hardware.tone, other.hardware.tone);
+        take(&mut self.hardware.noise, other.hardware.noise);
+        take(&mut self.hardware.eq, other.hardware.eq);
+    }
+    // Keep an external change (e.g. volume wheel) if the user only changed mute.
+    pub fn preserve_levels(&mut self, old: Self, current: Self) {
+        for (want, prior, now) in [
+            (
+                &mut self.audio.output,
+                old.audio.output,
+                current.audio.output,
+            ),
+            (&mut self.audio.mic, old.audio.mic, current.audio.mic),
+        ] {
+            if let (Some(w), Some(p), Some(n)) = (want, prior, now) {
+                if w.percent == p.percent {
+                    w.percent = n.percent
+                }
+                if w.muted == p.muted {
+                    w.muted = n.muted
+                }
+            }
+        }
+    }
+    // Updating a profile while one device is asleep should keep its saved fields.
+    pub fn merge_available(&mut self, new: Self) {
+        self.mouse = new.mouse.or(self.mouse);
+        self.audio.output = new.audio.output.or(self.audio.output);
+        self.audio.mic = new.audio.mic.or(self.audio.mic);
+        self.hardware.sleep = new.hardware.sleep.or(self.hardware.sleep);
+        self.hardware.eq = new.hardware.eq.or(self.hardware.eq);
+        self.hardware.tone = new.hardware.tone.or(self.hardware.tone);
+        self.hardware.noise = new.hardware.noise.or(self.hardware.noise);
+    }
+    fn apply_sound(self, live: Self) -> Res<()> {
+        let patch = self.sound_changes(live);
+        headset::apply(patch.hardware)?;
+        if let (Some(a), Some(b)) = (live.audio.output, patch.audio.output) {
+            audio::apply(false, a, b)?
+        }
+        if let (Some(a), Some(b)) = (live.audio.mic, patch.audio.mic) {
+            audio::apply(true, a, b)?
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Profile {
+    pub name: String,
+    pub settings: Draft,
+}
+fn config() -> Res<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|p| PathBuf::from(p).join("Orbit").join("profiles.json"))
+        .ok_or("Недоступен LOCALAPPDATA".into())
+}
+pub fn load() -> Res<Vec<Profile>> {
+    let path = config()?;
+    if !path.exists() {
+        return Ok(vec![]);
+    }
+    serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
+        .map_err(|_| "Ошибка чтения profiles.json".into())
+}
+pub fn save(profiles: &[Profile]) -> Res<()> {
+    store(config()?, profiles)
+}
+fn store<T: Serialize + ?Sized>(path: PathBuf, profiles: &T) -> Res<()> {
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("tmp");
+    let bytes = serde_json::to_vec_pretty(profiles).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, bytes)
+        .and_then(|_| std::fs::rename(tmp, path))
+        .map_err(|e| e.to_string())
+}
+
+/// Local, opt-in recovery. Only include the device that the user applied.
+/// Loading a snapshot only stages values in the editor.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Default)]
+pub struct Recovery {
+    pub before: Draft,
+    pub requested: Draft,
+}
+impl Recovery {
+    pub fn load() -> Res<Self> {
+        let path = config()?.with_file_name("recovery.json");
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
+            .map_err(|_| "Ошибка чтения recovery.json".into())
+    }
+    pub fn record(&mut self, old: Draft, task: Task) {
+        match task {
+            Task::Mouse(want) => {
+                self.before.mouse = old.mouse;
+                self.requested.mouse = Some(want)
+            }
+            Task::Onboard => {
+                self.before.mouse = old.mouse;
+            }
+            Task::Sound { draft, old } => {
+                let mut from = old;
+                from.mouse = None;
+                let mut to = draft;
+                to.mouse = None;
+                self.before.merge_available(from);
+                self.requested.merge_available(to);
+            }
+            _ => {}
+        }
+    }
+    pub fn save(&self) -> Res<()> {
+        store(config()?.with_file_name("recovery.json"), self)
+    }
+}
+#[derive(Clone, Copy)]
+pub enum Task {
+    Scan,
+    Remember(Preferences),
+    Mouse(mouse::Settings),
+    Onboard,
+    Sound { draft: Draft, old: Draft },
+    Exit,
+}
+pub struct Update {
+    pub prefs: Preferences,
+    pub live: Live,
+    pub task: Task,
+    pub result: Res<()>,
+}
+pub struct Worker {
+    pub tx: mpsc::Sender<Task>,
+    pub latest: Arc<Mutex<Option<Update>>>,
+    join: Option<thread::JoinHandle<Res<()>>>,
+}
+impl Worker {
+    pub fn start(window: Arc<winit::window::Window>, tray: Option<Tray>) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let latest = Arc::new(Mutex::new(None));
+        let out = latest.clone();
+        let join = thread::spawn(move || {
+            let mut session = mouse::Session::default();
+            let mut links = reconnect::Links::default();
+            let initial = Preferences::load();
+            let mut startup_error = initial.as_ref().err().cloned();
+            let mut prefs = initial.unwrap_or_default();
+            loop {
+                let task = match rx.recv_timeout(Duration::from_secs(60)) {
+                    Err(mpsc::RecvTimeoutError::Disconnected) | Ok(Task::Exit) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => Task::Scan,
+                    Ok(task) => task,
+                };
+                let mut result = match task {
+                    Task::Scan => Ok(()),
+                    Task::Remember(new) => new.save().map(|()| prefs = new),
+                    Task::Mouse(w) => session.apply(w),
+                    Task::Onboard => session.restore(),
+                    Task::Sound { draft, old } => draft.apply_sound(old),
+                    Task::Exit => break,
+                };
+                let mut live = Live::read();
+                if matches!(task, Task::Scan) {
+                    result = if let Some(e) = startup_error.take() {
+                        Err(e)
+                    } else {
+                        links.restore(prefs, &mut live, &mut session)
+                    };
+                } else if result.is_ok() {
+                    let previous = prefs;
+                    prefs.after_success(task, &live);
+                    if prefs != previous {
+                        result = prefs.save()
+                    }
+                }
+                links = reconnect::Links::from_live(&live);
+                if let Some(t) = tray {
+                    t.update([
+                        live.mouse.as_ref().ok().and_then(|m| m.battery),
+                        live.headset.as_ref().ok().map(|h| h.battery),
+                    ])
+                }
+                let mut slot = out.lock().unwrap();
+                // Bound the queue while the window is hidden and preserve action results.
+                if !matches!(task, Task::Scan)
+                    || slot
+                        .as_ref()
+                        .is_none_or(|u: &Update| matches!(u.task, Task::Scan))
+                {
+                    *slot = Some(Update {
+                        live,
+                        task,
+                        result,
+                        prefs,
+                    })
+                } else if let Some(last) = slot.as_mut() {
+                    // While hidden, keep the pending confirmation but refresh the readings.
+                    last.live = live;
+                    last.prefs = prefs;
+                    if result.is_err() {
+                        last.result = result;
+                    }
+                }
+                drop(slot);
+                window.request_redraw();
+            }
+            // Exiting should never send a mode change to the mouse.
+            Ok(())
+        });
+        let _ = tx.send(Task::Scan);
+        Self {
+            tx,
+            latest,
+            join: Some(join),
+        }
+    }
+    pub fn stop(&mut self) -> Res<()> {
+        let _ = self.tx.send(Task::Exit);
+        if let Some(t) = self.join.take() {
+            t.join().map_err(|_| "Сбой фоновой задачи")??
+        }
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn no_unsupported_fields() {
+        let mut active = Draft::default();
+        active.hardware.sleep = Some(15);
+        let mut disk = Draft::default();
+        disk.hardware.eq = Some([0; 5]);
+        disk.hardware.sleep = Some(30);
+        active.overlay(disk);
+        assert_eq!(active.hardware.sleep, Some(30));
+        assert!(active.hardware.eq.is_none())
+    }
+    #[test]
+    fn diff_only() {
+        let mut a = Draft::default();
+        a.hardware.sleep = Some(15);
+        a.hardware.tone = Some(0);
+        let mut b = a;
+        b.hardware.sleep = Some(16);
+        let patch = b.sound_changes(a);
+        assert_eq!(patch.hardware.sleep, Some(16));
+        assert!(patch.hardware.tone.is_none());
+        assert_eq!(b.sound_changes(b), Draft::default())
+    }
+    #[test]
+    fn external_volume_and_unsaved_mute() {
+        let mut old = Draft::default();
+        old.audio.output = Some(audio::Level {
+            percent: 40,
+            muted: false,
+        });
+        let mut new = old;
+        new.audio.output.as_mut().unwrap().percent = 30;
+        let mut draft = old;
+        draft.audio.output.as_mut().unwrap().muted = true;
+        draft.preserve_levels(old, new);
+        assert_eq!(
+            draft.audio.output,
+            Some(audio::Level {
+                percent: 30,
+                muted: true
+            })
+        )
+    }
+    #[test]
+    fn offline_profile() {
+        let mut saved = Draft::default();
+        saved.hardware.sleep = Some(15);
+        let mut patch = Draft::default();
+        patch.hardware.tone = Some(0);
+        saved.merge_available(patch);
+        assert_eq!(saved.hardware.sleep, Some(15));
+        assert_eq!(saved.hardware.tone, Some(0))
+    }
+    #[test]
+    fn profiles_round_trip() {
+        let p = Profile {
+            name: "Тест".into(),
+            settings: Draft::default(),
+        };
+        let json = serde_json::to_vec(&p).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Profile>(&json).unwrap().name,
+            p.name
+        )
+    }
+}
+
+#[test]
+fn separate_recovery_for_both_panels() {
+    let mut previous = Draft::default();
+    let m = mouse::Settings {
+        x: 800,
+        y: 800,
+        hz: 4000,
+        lift: 2,
+    };
+    previous.mouse = Some(m);
+    previous.hardware.eq = Some([6, 4, 1, 6, 8]);
+    let mut edits = previous;
+    edits.hardware.eq = Some([5, 4, 1, 6, 8]);
+    let mut backup = Recovery::default();
+    backup.record(previous, Task::Mouse(mouse::Settings { hz: 2000, ..m }));
+    backup.record(
+        previous,
+        Task::Sound {
+            draft: edits,
+            old: previous,
+        },
+    );
+    assert_eq!(backup.before, previous);
+    assert_eq!(backup.requested.mouse.unwrap().hz, 2000);
+    assert_eq!(backup.requested.hardware.eq, edits.hardware.eq);
+    let data = serde_json::to_vec(&backup).unwrap();
+    let loaded: Recovery = serde_json::from_slice(&data).unwrap();
+    assert_eq!(loaded.before, previous);
+}
