@@ -1,0 +1,7 @@
+/target/
+*.exe
+*.pdb
+*.log
+.vs/
+.idea/
+profiles.json
