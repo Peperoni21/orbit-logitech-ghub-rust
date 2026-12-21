@@ -1,9 +1,11 @@
 //! PRO X 2 / Centurion. All commands are addressed to the paired subdevice.
+use crate::lang::tr;
 use crate::{Battery, Res};
 use hidapi::{HidApi, HidDevice};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 mod eq;
+pub const RECEIVER: u16 = 0x0af7;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
@@ -42,20 +44,24 @@ fn parse(r: &[u8], bridge: u8, f: u8, cmd: u8) -> Res<Option<Vec<u8>>> {
     }
     let end = r[1] as usize + 2;
     if end > r.len() || end < 5 || r[2] != 0 {
-        return Err("Некорректный кадр гарнитуры".into());
+        return Err(tr("Некорректный кадр гарнитуры", "Invalid headset packet").into());
     }
     let r = &r[..end];
     if r[3..].starts_with(&[0xff, bridge, 0x11]) {
-        return Err("Нет связи с гарнитурой".into());
+        return Err(tr("Нет связи с гарнитурой", "Headset offline").into());
     }
     if r[3..5] != [bridge, 0x10] || end < 10 {
         return Ok(None);
     }
     if r[7] != 0 || u16::from_be_bytes([r[5], r[6]]) as usize != end - 7 {
-        return Err("Ошибка длины Centurion".into());
+        return Err(tr("Ошибка длины Centurion", "Invalid Centurion packet length").into());
     }
     if end >= 12 && r[8..11] == [255, f, cmd] {
-        return Err(format!("Гарнитура отклонила команду ({:02X})", r[11]));
+        return Err(tr_format!(
+            "Гарнитура отклонила команду ({:02X})",
+            "Headset rejected the command ({:02X})",
+            r[11]
+        ));
     }
     if r[8..10] != [f, cmd] {
         return Ok(None);
@@ -73,21 +79,30 @@ struct Link {
     b: u8,
 }
 impl Link {
-    fn open() -> Res<Self> {
-        let api = HidApi::new().map_err(|e| e.to_string())?;
+    fn open(api: &HidApi) -> Res<Self> {
         let mut list = api.device_list().filter(|d| {
             d.vendor_id() == 0x46d
-                && d.product_id() == 0x0af7
+                && d.product_id() == RECEIVER
                 && d.usage_page() == 0xffa0
                 && d.usage() == 1
         });
-        let info = list.next().ok_or("Подключите USB-приёмник PRO X 2")?;
+        let info = list.next().ok_or(tr(
+            "Подключите USB-приёмник PRO X 2",
+            "Connect the PRO X 2 USB receiver",
+        ))?;
         if list.next().is_some() {
-            return Err("Оставьте один приёмник гарнитуры".into());
+            return Err(tr(
+                "Оставьте один приёмник гарнитуры",
+                "Connect only one headset receiver",
+            )
+            .into());
         }
-        let dev = info
-            .open_device(&api)
-            .map_err(|_| "Нет доступа к HID гарнитуры")?;
+        let dev = info.open_device(api).map_err(|_| {
+            tr(
+                "Нет доступа к HID гарнитуры",
+                "Cannot access the headset HID interface",
+            )
+        })?;
         dev.write(&packet(0, &[0, 1, 0, 3]))
             .map_err(|e| e.to_string())?;
         for _ in 0..5 {
@@ -100,7 +115,7 @@ impl Link {
                 return Ok(Self { dev, b: r[5] });
             }
         }
-        Err("Приёмник не ответил".into())
+        Err(tr("Приёмник не ответил", "Receiver did not respond").into())
     }
     fn call(&self, f: u8, func: u8, args: &[u8]) -> Res<Vec<u8>> {
         let cmd = func << 4 | 1;
@@ -121,12 +136,15 @@ impl Link {
                 return Ok(data);
             }
         }
-        Err("Гарнитура не ответила".into())
+        Err(tr("Гарнитура не ответила", "Headset did not respond").into())
     }
     fn feature(&self, id: u16) -> Res<(u8, u8)> {
         match self.call(0, 0, &id.to_be_bytes())?.as_slice() {
             [f, _, v, ..] if (1..=254).contains(f) => Ok((*f, *v)),
-            _ => Err(format!("Нет функции {id:04X}")),
+            _ => Err(tr_format!(
+                "Нет функции {id:04X}",
+                "Missing feature {id:04X}"
+            )),
         }
     }
     fn get(&self, id: u16) -> Res<(u8, u8, Vec<u8>)> {
@@ -136,7 +154,7 @@ impl Link {
     fn equalizer(&self) -> Res<(u8, eq::Bands)> {
         let (f, version, info) = self.get(0x0636)?;
         if version != 1 || info.get(2..5) != Some(&[244, 12, 5]) {
-            return Err("Неизвестный формат эквалайзера".into());
+            return Err(tr("Неизвестный формат эквалайзера", "Unknown equalizer format").into());
         }
         Ok((f, current_eq(|slot| self.call(f, 1, &[slot]))?))
     }
@@ -144,26 +162,31 @@ impl Link {
         let (f, v, data) = self.get(0x0604)?;
         match data.as_slice() {
             [1, 1, level] if v == 1 && *level <= 100 => Ok((f, *level)),
-            _ => Err("Неизвестная версия самопрослушивания".into()),
+            _ => Err(tr(
+                "Неизвестная версия самопрослушивания",
+                "Unknown sidetone version",
+            )
+            .into()),
         }
     }
     fn sleep(&self) -> Res<(u8, u8)> {
         let (f, v, d) = self.get(0x0108)?;
         if d.len() != 1 || v != 1 {
-            return Err("Неизвестная версия таймера".into());
+            return Err(tr("Неизвестная версия таймера", "Unknown timer version").into());
         }
         Ok((f, d[0]))
     }
     fn noise(&self) -> Res<(u8, bool)> {
         let (f, v, d) = self.get(0x0602)?;
         if d.len() != 1 || v != 1 || d[0] > 1 {
-            return Err("Неизвестный режим микрофона".into());
+            return Err(tr("Неизвестный режим микрофона", "Unknown microphone mode").into());
         }
         Ok((f, d[0] == 1))
     }
     fn state(&self) -> Res<Headset> {
         let (_, _, p) = self.get(0x0104)?;
-        let battery = Battery::from_reply(&p).ok_or("Нет данных батареи")?;
+        let battery =
+            Battery::from_reply(&p).ok_or(tr("Нет данных батареи", "Battery data unavailable"))?;
         let settings = Settings {
             sleep: self.sleep().ok().map(|s| s.1),
             tone: self.tone().ok().map(|s| s.1),
@@ -174,32 +197,39 @@ impl Link {
     }
 }
 pub fn read() -> Res<Headset> {
-    Link::open()?.state()
+    read_from(&HidApi::new().map_err(|e| e.to_string())?)
+}
+pub fn read_from(api: &HidApi) -> Res<Headset> {
+    Link::open(api)?.state()
 }
 /// None in a patch means leave this parameter untouched.
 pub fn apply(patch: Settings) -> Res<()> {
     if patch == Settings::default() {
         return Ok(());
     }
-    let l = Link::open()?;
+    let l = Link::open(&HidApi::new().map_err(|e| e.to_string())?)?;
     if let Some(n) = patch.sleep {
         let (f, old) = l.sleep()?;
         if old != n {
             l.call(f, 1, &[n])?;
             if l.sleep()?.1 != n {
-                return Err("Таймер не подтверждён".into());
+                return Err(tr("Таймер не подтверждён", "Sleep timer not confirmed").into());
             }
         }
     }
     if let Some(n) = patch.tone {
         if n > 100 {
-            return Err("Допустимо от 0 до 100%".into());
+            return Err(tr("Допустимо от 0 до 100%", "Use a value between 0 and 100%").into());
         }
         let (f, old) = l.tone()?;
         if old != n {
             l.call(f, 1, &[1, n])?;
             if l.tone()?.1 != n {
-                return Err("Уровень своего голоса не подтверждён".into());
+                return Err(tr(
+                    "Уровень своего голоса не подтверждён",
+                    "Sidetone level not confirmed",
+                )
+                .into());
             }
         }
     }
@@ -208,7 +238,11 @@ pub fn apply(patch: Settings) -> Res<()> {
         if old != on {
             l.call(f, 1, &[u8::from(on)])?;
             if l.noise()?.1 != on {
-                return Err("Настройка микрофона не подтверждена".into());
+                return Err(tr(
+                    "Настройка микрофона не подтверждена",
+                    "Microphone setting not confirmed",
+                )
+                .into());
             }
         }
     }
@@ -222,7 +256,11 @@ pub fn apply(patch: Settings) -> Res<()> {
                     return Ok(());
                 }
             }
-            return Err("Гарнитура не подтвердила EQ. Правки сохранены".into());
+            return Err(tr(
+                "Гарнитура не подтвердила EQ. Правки сохранены",
+                "EQ not confirmed. Your edits are still available",
+            )
+            .into());
         }
     }
     Ok(())

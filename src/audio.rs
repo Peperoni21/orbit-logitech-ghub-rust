@@ -1,5 +1,6 @@
 //! Bind both Windows Core Audio endpoints by their interface property.
 //! Never change the system default or fall back to another sound card.
+use crate::lang::tr;
 use crate::Res;
 use serde::{Deserialize, Serialize};
 use windows::Win32::{
@@ -61,7 +62,11 @@ fn endpoint(input: bool) -> Res<(IAudioEndpointVolume, Com)> {
             };
             if target(&name.to_string()) {
                 if found.is_some() {
-                    return Err("Найдено несколько PRO X 2".into());
+                    return Err(tr(
+                        "Найдено несколько PRO X 2",
+                        "Multiple PRO X 2 devices found",
+                    )
+                    .into());
                 }
                 found = Some(
                     d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
@@ -69,9 +74,13 @@ fn endpoint(input: bool) -> Res<(IAudioEndpointVolume, Com)> {
                 );
             }
         }
-        found
-            .map(|v| (v, guard))
-            .ok_or_else(|| "Нет активного аудиоустройства PRO X 2".into())
+        found.map(|v| (v, guard)).ok_or_else(|| {
+            tr(
+                "Нет активного аудиоустройства PRO X 2",
+                "No active PRO X 2 audio device",
+            )
+            .into()
+        })
     }
 }
 fn level(dev: &IAudioEndpointVolume) -> Res<Level> {
@@ -102,7 +111,7 @@ pub fn apply(mic: bool, old: Level, want: Level) -> Res<()> {
         return Ok(());
     }
     if want.percent > 100 {
-        return Err("Уровень выше 100%".into());
+        return Err(tr("Уровень выше 100%", "Level exceeds 100%").into());
     }
     let pair = endpoint(mic)?;
     let dev = &pair.0;
@@ -127,7 +136,11 @@ pub fn apply(mic: bool, old: Level, want: Level) -> Res<()> {
     if (changed && after.muted != want.muted)
         || (adjusted && after.percent.abs_diff(want.percent) > 1)
     {
-        return Err("Windows не подтвердила уровень звука".into());
+        return Err(tr(
+            "Windows не подтвердила уровень звука",
+            "Windows did not confirm the volume",
+        )
+        .into());
     }
     Ok(())
 }

@@ -1,5 +1,6 @@
 //! Small, self-contained taskbar artwork. The symbol and battery value share
 //! one Windows notification slot so Explorer cannot separate or reorder them.
+use crate::lang::tr;
 use crate::Battery;
 use windows::core::w;
 use windows::Win32::{Graphics::Gdi::*, System::Registry::*, UI::WindowsAndMessaging::*};
@@ -21,8 +22,18 @@ impl Kind {
             Self::Headset => "PRO X 2 LIGHTSPEED",
         };
         let info = b
-            .map(|b| format!("{}%{}", b.pct, if b.charging { " · зарядка" } else { "" }))
-            .unwrap_or_else(|| "заряд недоступен".into());
+            .map(|b| {
+                format!(
+                    "{}%{}",
+                    b.pct,
+                    if b.charging {
+                        tr(" · зарядка", " · charging")
+                    } else {
+                        ""
+                    }
+                )
+            })
+            .unwrap_or_else(|| tr("заряд недоступен", "battery unavailable").into());
         format!("{title}  ·  {info}\nOrbit")
     }
 }

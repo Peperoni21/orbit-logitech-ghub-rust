@@ -1,12 +1,14 @@
 //! HID++ 2.0. Only use the vendor collection for long reports.
 //! Never change flash or switch profiles as part of detection.
+use crate::hidpp::Hidpp;
+use crate::lang::tr;
 use crate::{Battery, Res};
-use hidapi::{HidApi, HidDevice};
+use hidapi::HidApi;
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-const WIRED: u16 = 0xc09b;
-const RADIO: u16 = 0xc54d;
+pub const WIRED: u16 = 0xc09b;
+pub const RADIO: u16 = 0xc54d;
 const MODEL: [u8; 6] = [0x40, 0xa9, 0xc0, 0x9b, 0, 0];
 pub const RATES: [u16; 7] = [125, 250, 500, 1000, 2000, 4000, 8000];
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,15 +23,14 @@ pub struct Settings {
 pub struct Mouse {
     pub battery: Option<Battery>,
     pub usb: bool,
+    pub address: u8,
     pub onboard: bool,
     pub settings: Settings,
     pub steps: Vec<u16>,
     pub mask: u8,
 }
 struct Device {
-    hid: HidDevice,
-    addr: u8,
-    seq: u8,
+    link: Hidpp,
     serial: [u8; 4],
     dpi: u8,
     rate: u8,
@@ -41,7 +42,7 @@ pub struct Session(Option<[u8; 4]>);
 fn decode_ladder(bytes: &[u8]) -> Res<Option<Vec<u16>>> {
     let mut list = Vec::<u16>::new();
     let mut step = None;
-    let bad = "Повреждён список DPI";
+    let bad = tr("Повреждён список DPI", "Invalid DPI list");
     for chunk in bytes.as_chunks::<2>().0 {
         let n = u16::from_be_bytes([chunk[0], chunk[1]]);
         if n == 0 {
@@ -83,11 +84,15 @@ fn rate_index(mask: u8, hz: u16) -> Res<u8> {
         .position(|&n| n == hz)
         .filter(|i| mask & (1 << i) != 0)
         .map(|i| i as u8)
-        .ok_or("Частота недоступна".into())
+        .ok_or(tr("Частота недоступна", "Polling rate unavailable").into())
 }
 fn dpi_params(s: Settings, steps: &[u16]) -> Res<[u8; 6]> {
     if !(1..=3).contains(&s.lift) || [s.x, s.y].iter().any(|v| steps.binary_search(v).is_err()) {
-        return Err("Проверьте DPI и высоту отрыва".into());
+        return Err(tr(
+            "Проверьте DPI и высоту отрыва",
+            "Check DPI and lift-off distance",
+        )
+        .into());
     }
     let [a, b] = s.x.to_be_bytes();
     let [c, d] = s.y.to_be_bytes();
@@ -107,7 +112,7 @@ fn current_rate(addr: u8, mut request: impl FnMut(u8, &[u8]) -> Res<[u8; 16]>) -
     RATES
         .get(i as usize)
         .copied()
-        .ok_or("Неизвестная частота".into())
+        .ok_or(tr("Неизвестная частота", "Unknown polling rate").into())
 }
 fn available_rates(addr: u8, mut request: impl FnMut(u8, &[u8]) -> Res<[u8; 16]>) -> Res<u8> {
     let link = request(0, &[channel(addr)])?[1];
@@ -115,27 +120,39 @@ fn available_rates(addr: u8, mut request: impl FnMut(u8, &[u8]) -> Res<[u8; 16]>
     Ok(link & active & 127)
 }
 impl Device {
-    fn open() -> Res<Self> {
-        let api = HidApi::new().map_err(|e| e.to_string())?;
-        let mut last = String::from("Подключите приёмник или кабель USB");
+    fn open(api: &HidApi) -> Res<Self> {
+        let mut last = String::from(tr(
+            "Подключите приёмник или кабель USB",
+            "Connect the receiver or USB cable",
+        ));
         for pid in [WIRED, RADIO] {
-            for info in api.device_list().filter(|d| {
+            let mut candidates = api.device_list().filter(|d| {
                 d.vendor_id() == 0x46d
                     && d.product_id() == pid
                     && d.usage_page() == 0xff00
                     && d.usage() == 2
-            }) {
-                let hid = match info.open_device(&api) {
+            });
+            if let Some(info) = candidates.next() {
+                if candidates.next().is_some() {
+                    return Err(tr(
+                        "Подключите только одну мышь этого типа",
+                        "Connect only one mouse of this type",
+                    )
+                    .into());
+                }
+                let hid = match info.open_device(api) {
                     Ok(d) => d,
                     Err(_) => {
-                        last = "Нет доступа к HID мыши".into();
+                        last = tr(
+                            "Нет доступа к HID мыши",
+                            "Cannot access the mouse HID interface",
+                        )
+                        .into();
                         continue;
                     }
                 };
                 let mut d = Self {
-                    hid,
-                    addr: 0,
-                    seq: 7,
+                    link: Hidpp::new(hid, None),
                     serial: [0; 4],
                     dpi: 0,
                     rate: 0,
@@ -143,8 +160,8 @@ impl Device {
                 };
                 // A single paired mouse normally uses slot 1. Try the other slots only if another device answered.
                 for slot in 1..=6 {
-                    d.addr = if pid == WIRED { 255 } else { slot };
-                    let info = match d.feature(3).and_then(|f| d.call(f, 0, &[])) {
+                    d.link.addr = if pid == WIRED { 255 } else { slot };
+                    let info = match d.link.feature(3).and_then(|f| d.link.call(f, 0, &[])) {
                         Ok(reply) => reply,
                         Err(e) => {
                             last = e;
@@ -152,95 +169,61 @@ impl Device {
                         }
                     };
                     if !matches_model(&info) {
-                        last = "Модель мыши не подтверждена".into();
+                        last =
+                            tr("Модель мыши не подтверждена", "Mouse model not confirmed").into();
                         if pid == WIRED {
                             break;
                         }
                         continue;
                     }
                     d.serial.copy_from_slice(&info[1..5]);
-                    d.dpi = d.feature(0x2202)?;
-                    d.rate = d.feature(0x8061)?;
-                    d.memory = d.feature(0x8100)?;
+                    d.dpi = d.link.feature(0x2202)?;
+                    d.rate = d.link.feature(0x8061)?;
+                    d.memory = d.link.feature(0x8100)?;
                     return Ok(d);
                 }
             }
         }
         Err(last)
     }
-    fn call(&mut self, feature: u8, func: u8, data: &[u8]) -> Res<[u8; 16]> {
-        self.seq = self.seq % 15 + 1;
-        let cmd = (func << 4) | self.seq;
-        let mut p = [0u8; 20];
-        p[..4].copy_from_slice(&[0x11, self.addr, feature, cmd]);
-        p[4..4 + data.len()].copy_from_slice(data);
-        self.hid
-            .write(&p)
-            .map_err(|_| "Не удалось отправить запрос мыши")?;
-        let until = Instant::now() + Duration::from_millis(if feature == 0 { 1600 } else { 1100 });
-        let mut r = [0; 64];
-        while let Some(left) = until.checked_duration_since(Instant::now()) {
-            let n = self
-                .hid
-                .read_timeout(&mut r, left.as_millis() as i32)
-                .map_err(|_| "Ошибка чтения HID мыши")?;
-            if n == 0 {
-                break;
-            }
-            if n < 6 || r[1] != self.addr || r[0] != 0x11 {
-                continue;
-            }
-            if [0xff, 0x8f].contains(&r[2]) && r[3..5] == [feature, cmd] {
-                return Err(format!(
-                    "HID++ {:02X} · команда {:02X}/{func}",
-                    r[5], feature
-                ));
-            }
-            if n >= 20 && r[2..4] == [feature, cmd] {
-                return Ok(r[4..20].try_into().unwrap());
-            }
-        }
-        Err("Разбудите мышь и обновите данные".into())
-    }
-    fn feature(&mut self, id: u16) -> Res<u8> {
-        let f = self.call(0, 0, &id.to_be_bytes())?[0];
-        if f == 0 || f == 255 {
-            Err(format!("Функция {id:04X} недоступна"))
-        } else {
-            Ok(f)
-        }
-    }
     fn onboard(&mut self) -> Res<bool> {
-        match self.call(self.memory, 2, &[])?[0] {
+        match self.link.call(self.memory, 2, &[])?[0] {
             1 => Ok(true),
             2 => Ok(false),
-            _ => Err("Неизвестный режим мыши".into()),
+            _ => Err(tr("Неизвестный режим мыши", "Unknown mouse mode").into()),
         }
     }
     fn change_mode(&mut self, onboard: bool) -> Res<()> {
-        self.call(self.memory, 1, &[if onboard { 1 } else { 2 }])?;
+        self.link
+            .call(self.memory, 1, &[if onboard { 1 } else { 2 }])?;
         if self.onboard()? != onboard {
-            return Err("Мышь не подтвердила смену режима".into());
+            return Err(tr(
+                "Мышь не подтвердила смену режима",
+                "Mouse mode change not confirmed",
+            )
+            .into());
         }
         Ok(())
     }
     fn steps(&mut self) -> Res<Vec<u16>> {
         let mut data = vec![];
         for page in 0..12 {
-            let reply = self.call(self.dpi, 2, &[0, 0, page])?;
+            let reply = self.link.call(self.dpi, 2, &[0, 0, page])?;
             if reply[..3] != [0, 0, page] {
-                return Err("Неверная страница DPI".into());
+                return Err(tr("Неверная страница DPI", "Invalid DPI page").into());
             }
             data.extend_from_slice(&reply[3..]);
             if let Some(list) = decode_ladder(&data)? {
                 return Ok(list);
             }
         }
-        Err("Не удалось прочитать шаги DPI".into())
+        Err(tr("Не удалось прочитать шаги DPI", "Could not read DPI steps").into())
     }
     fn current(&mut self) -> Res<Settings> {
-        let r = self.call(self.dpi, 5, &[0])?;
-        let hz = current_rate(self.addr, |func, args| self.call(self.rate, func, args))?;
+        let r = self.link.call(self.dpi, 5, &[0])?;
+        let hz = current_rate(self.link.addr, |func, args| {
+            self.link.call(self.rate, func, args)
+        })?;
         Ok(Settings {
             x: u16::from_be_bytes([r[1], r[2]]),
             y: u16::from_be_bytes([r[5], r[6]]),
@@ -251,11 +234,14 @@ impl Device {
     fn snapshot(&mut self) -> Res<Mouse> {
         let onboard = self.onboard()?;
         let settings = self.current()?;
-        let mask = available_rates(self.addr, |func, args| self.call(self.rate, func, args))?;
+        let mask = available_rates(self.link.addr, |func, args| {
+            self.link.call(self.rate, func, args)
+        })?;
         let steps = self.steps()?;
         let battery = self
+            .link
             .feature(0x1004)
-            .and_then(|f| self.call(f, 1, &[]))
+            .and_then(|f| self.link.call(f, 1, &[]))
             .ok()
             .and_then(|r| Battery::from_reply(&r));
         Ok(Mouse {
@@ -264,16 +250,18 @@ impl Device {
             battery,
             mask,
             onboard,
-            usb: self.addr == 255,
+            usb: self.link.addr == 255,
+            address: self.link.addr,
         })
     }
     fn write_settings(&mut self, want: Settings, steps: &[u16], mask: u8) -> Res<()> {
         let current = self.current()?;
         if (current.x, current.y, current.lift) != (want.x, want.y, want.lift) {
-            self.call(self.dpi, 6, &dpi_params(want, steps)?)?;
+            self.link.call(self.dpi, 6, &dpi_params(want, steps)?)?;
         }
         if current.hz != want.hz {
-            self.call(self.rate, 3, &[rate_index(mask, want.hz)?])?;
+            self.link
+                .call(self.rate, 3, &[rate_index(mask, want.hz)?])?;
         }
         // Read back without issuing another write while the link settles.
         let mut got = self.current()?;
@@ -285,16 +273,28 @@ impl Device {
             got = self.current()?;
         }
         if got.hz != want.hz {
-            return Err(format!("Мышь сообщает {} Гц вместо {} Гц", got.hz, want.hz));
+            return Err(tr_format!(
+                "Мышь сообщает {} Гц вместо {} Гц",
+                "Mouse reports {} Hz instead of {} Hz",
+                got.hz,
+                want.hz
+            ));
         }
         if got != want {
-            return Err("Мышь не подтвердила DPI или высоту отрыва".into());
+            return Err(tr(
+                "Мышь не подтвердила DPI или высоту отрыва",
+                "DPI or lift-off distance not confirmed",
+            )
+            .into());
         }
         Ok(())
     }
 }
 pub fn read() -> Res<Mouse> {
-    Device::open()?.snapshot()
+    read_from(&HidApi::new().map_err(|e| e.to_string())?)
+}
+pub fn read_from(api: &HidApi) -> Res<Mouse> {
+    Device::open(api)?.snapshot()
 }
 impl Session {
     pub fn apply(&mut self, want: Settings) -> Res<()> {
@@ -308,12 +308,12 @@ impl Session {
         select: impl FnOnce(Settings) -> Settings,
         radio_only: bool,
     ) -> Res<()> {
-        let mut dev = Device::open()?;
-        if radio_only && dev.addr == 255 {
-            return Err("Мышь переключилась на USB".into());
+        let mut dev = Device::open(&HidApi::new().map_err(|e| e.to_string())?)?;
+        if radio_only && dev.link.addr == 255 {
+            return Err(tr("Мышь переключилась на USB", "Mouse switched to USB").into());
         }
         if self.0.is_some_and(|id| id != dev.serial) {
-            return Err("Уже активна другая мышь".into());
+            return Err(tr("Уже активна другая мышь", "Another mouse is active").into());
         }
         let old = dev.snapshot()?;
         let want = select(old.settings);
@@ -342,17 +342,17 @@ impl Session {
                 dev.write_settings(old.settings, &old.steps, old.mask)
             };
             return Err(if undo.is_ok() {
-                format!("{e}. Изменения отменены")
+                tr_format!("{e}. Изменения отменены", "{e}. Changes reverted")
             } else {
-                format!("{e}. Проверьте режим мыши")
+                tr_format!("{e}. Проверьте режим мыши", "{e}. Check mouse mode")
             });
         }
         Ok(())
     }
     pub fn restore(&mut self) -> Res<()> {
-        let mut dev = Device::open()?;
+        let mut dev = Device::open(&HidApi::new().map_err(|e| e.to_string())?)?;
         if self.0.is_some_and(|id| id != dev.serial) {
-            return Err("Подключена другая мышь".into());
+            return Err(tr("Подключена другая мышь", "A different mouse is connected").into());
         }
         if !dev.onboard()? {
             dev.change_mode(true)?;

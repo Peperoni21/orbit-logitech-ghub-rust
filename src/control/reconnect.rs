@@ -1,6 +1,7 @@
 //! Opt-in restoration. Remember only the radio report rate and/or EQ.
 //! No audio endpoint, microphone, volume, DPI or stored profile is selected.
 use super::{config, store, Live, Task};
+use crate::lang::tr;
 use crate::{headset, mouse, Res};
 use serde::{Deserialize, Serialize};
 
@@ -15,8 +16,13 @@ impl Preferences {
         if !path.exists() {
             return Ok(Self::default());
         }
-        serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
-            .map_err(|_| "Не удалось прочитать reconnect.json".into())
+        serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?).map_err(|_| {
+            tr(
+                "Не удалось прочитать reconnect.json",
+                "Could not read reconnect.json",
+            )
+            .into()
+        })
     }
     pub fn save(self) -> Res<()> {
         store(config()?.with_file_name("reconnect.json"), &self)
@@ -159,6 +165,7 @@ mod tests {
         prefs.after_success(
             Task::Onboard,
             &Live {
+                devices: Ok(vec![]),
                 mouse: Err(String::new()),
                 headset: Err(String::new()),
                 audio: Default::default(),

@@ -22,6 +22,7 @@ struct Desktop {
     surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
     renderer: EguiSoftwareRender,
     wake: Option<Instant>,
+    rescan: Option<Instant>,
 }
 type Error = Box<dyn std::error::Error>;
 impl Desktop {
@@ -61,6 +62,7 @@ impl Desktop {
             surface,
             renderer,
             wake: None,
+            rescan: None,
         })
     }
     fn visible(&self) -> bool {
@@ -120,7 +122,10 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested | WindowEvent::Destroyed => events.exit(),
             WindowEvent::RedrawRequested => {
                 if let Err(e) = d.draw() {
-                    tray::notice(&format!("Не удалось отрисовать окно. {e}"));
+                    tray::notice(&tr_format!(
+                        "Не удалось отрисовать окно. {e}",
+                        "Could not draw the window. {e}"
+                    ));
                     events.exit()
                 }
             }
@@ -130,15 +135,20 @@ impl ApplicationHandler for App {
     }
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         let Some(d) = self.0.as_mut() else { return };
-        events.set_control_flow(ControlFlow::Wait);
-        if let Some(t) = d.wake {
-            if t <= Instant::now() {
-                d.wake = None;
-                d.window.request_redraw()
-            } else {
-                events.set_control_flow(ControlFlow::WaitUntil(t))
-            }
+        let now = Instant::now();
+        if tray::take_device_change() {
+            d.rescan = Some(now + Duration::from_millis(850));
         }
+        if d.rescan.is_some_and(|t| t <= now) {
+            d.rescan = None;
+            d.gui.connection_changed();
+        }
+        if d.wake.is_some_and(|t| t <= now) {
+            d.wake = None;
+            d.window.request_redraw();
+        }
+        let next = d.wake.into_iter().chain(d.rescan).min();
+        events.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
     fn exiting(&mut self, _: &ActiveEventLoop) {
         if let Some(mut d) = self.0.take() {

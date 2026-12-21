@@ -30,9 +30,9 @@ pub fn header(
         p,
         o + vec2(0., 25.),
         if is_mouse {
-            "М Ы Ш Ь"
+            tr("М Ы Ш Ь", "M O U S E")
         } else {
-            "Г А Р Н И Т У Р А"
+            tr("Г А Р Н И Т У Р А", "H E A D S E T")
         },
         11.,
         c,
@@ -74,7 +74,10 @@ fn dpi_row(ui: &mut Ui, o: Pos2, w: f32, title: &str, v: &mut u16, steps: &[u16]
     if test.changed() {
         *v = mouse::nearest(steps, tmp)
     }
-    test.on_hover_text("Нажмите для ввода числа или потяните в сторону");
+    test.on_hover_text(tr(
+        "Нажмите для ввода числа или потяните в сторону",
+        "Click to enter a value or drag to adjust",
+    ));
     let index = steps
         .binary_search(v)
         .unwrap_or_else(|i| i.min(steps.len() - 1));
@@ -101,7 +104,11 @@ pub fn mouse_body(
     if button(
         ui,
         box_at(o, w - 205., 0., 80., 28.),
-        if *split { "X и Y" } else { "X = Y" },
+        if *split {
+            tr("X и Y", "X and Y")
+        } else {
+            "X = Y"
+        },
         FILL,
         LIME,
         true,
@@ -116,15 +123,22 @@ pub fn mouse_body(
         o,
         w,
         if *split {
-            "Ось X"
+            tr("Ось X", "X axis")
         } else {
-            "Чувствительность"
+            tr("Чувствительность", "Sensitivity")
         },
         &mut s.x,
         &m.steps,
     );
     if *split {
-        dpi_row(ui, o + vec2(0., 59.), w, "Ось Y", &mut s.y, &m.steps)
+        dpi_row(
+            ui,
+            o + vec2(0., 59.),
+            w,
+            tr("Ось Y", "Y axis"),
+            &mut s.y,
+            &m.steps,
+        )
     } else {
         let picks = [400, 800, 1200, 1600, 3200];
         if let Some(i) = group(
@@ -142,7 +156,7 @@ pub fn mouse_body(
     label(
         ui.painter(),
         o + vec2(0., 149.),
-        "Частота опроса",
+        tr("Частота опроса", "Polling rate"),
         15.,
         TEXT,
         true,
@@ -150,7 +164,7 @@ pub fn mouse_body(
     right(
         ui.painter(),
         o + vec2(w, 149.),
-        &format!("{} Гц", s.hz),
+        &tr_format!("{} Гц", "{} Hz", s.hz),
         15.,
         LIME,
     );
@@ -175,7 +189,7 @@ pub fn mouse_body(
     label(
         ui.painter(),
         o + vec2(0., 237.),
-        "Высота отрыва",
+        tr("Высота отрыва", "Lift-off distance"),
         15.,
         TEXT,
         true,
@@ -183,7 +197,11 @@ pub fn mouse_body(
     if let Some(i) = group(
         ui,
         box_at(o, 0., 258., w, 34.),
-        &["Низкая", "Средняя", "Высокая"],
+        &[
+            tr("Низкая", "Low"),
+            tr("Средняя", "Medium"),
+            tr("Высокая", "High"),
+        ],
         s.lift.checked_sub(1).map(usize::from),
         LIME,
     ) {
@@ -192,7 +210,10 @@ pub fn mouse_body(
     label(
         ui.painter(),
         o + vec2(0., 319.),
-        "Изменения действуют в программном режиме.",
+        tr(
+            "Изменения действуют в программном режиме.",
+            "Changes take effect in software mode.",
+        ),
         13.,
         SOFT,
         false,
@@ -206,9 +227,15 @@ fn level(ui: &mut Ui, o: Pos2, w: f32, title: &str, l: &mut Option<audio::Level>
             ui.painter(),
             o + vec2(0., 36.),
             if mic {
-                "Включите микрофон PRO X 2 в параметрах Windows"
+                tr(
+                    "Включите микрофон PRO X 2 в параметрах Windows",
+                    "Enable the PRO X 2 microphone in Windows settings",
+                )
             } else {
-                "Нет выхода PRO X 2 в Windows"
+                tr(
+                    "Нет выхода PRO X 2 в Windows",
+                    "No PRO X 2 output in Windows",
+                )
             },
             13.,
             SOFT,
@@ -229,9 +256,9 @@ fn level(ui: &mut Ui, o: Pos2, w: f32, title: &str, l: &mut Option<audio::Level>
         ui,
         box_at(o, w - 90., -2., 90., 27.),
         if l.muted {
-            "Включить"
+            tr("Включить", "Unmute")
         } else {
-            "Отключить"
+            tr("Отключить", "Mute")
         },
         FILL,
         col,
@@ -260,7 +287,10 @@ pub fn sound(
     if let Some(i) = group(
         ui,
         box_at(o, 0., 0., w, 33.),
-        &["Звук и микрофон", "Эквалайзер"],
+        &[
+            tr("Звук и микрофон", "Audio and mic"),
+            tr("Эквалайзер", "Equalizer"),
+        ],
         Some(*show_eq as usize),
         BLUE,
     ) {
@@ -273,20 +303,37 @@ pub fn sound(
             empty(
                 ui,
                 o,
-                "Эквалайзер недоступен",
-                "Проверьте подключение LIGHTSPEED.",
+                tr("Эквалайзер недоступен", "Equalizer unavailable"),
+                tr(
+                    "Проверьте подключение LIGHTSPEED.",
+                    "Check the LIGHTSPEED connection.",
+                ),
             )
         }
         return;
     }
-    level(ui, o + vec2(0., 54.), w, "Громкость", &mut a.output, false);
-    level(ui, o + vec2(0., 117.), w, "Микрофон", &mut a.mic, true);
+    level(
+        ui,
+        o + vec2(0., 54.),
+        w,
+        tr("Громкость", "Volume"),
+        &mut a.output,
+        false,
+    );
+    level(
+        ui,
+        o + vec2(0., 117.),
+        w,
+        tr("Микрофон", "Microphone"),
+        &mut a.mic,
+        true,
+    );
     line(ui.painter(), o, w, 178.);
     if let Some(v) = h.tone.as_mut() {
         label(
             ui.painter(),
             o + vec2(0., 201.),
-            "Свой голос в наушниках",
+            tr("Свой голос в наушниках", "Sidetone"),
             15.,
             TEXT,
             true,
@@ -310,7 +357,10 @@ pub fn sound(
         label(
             ui.painter(),
             o + vec2(0., 208.),
-            "Для настроек гарнитуры нужен LIGHTSPEED.",
+            tr(
+                "Для настроек гарнитуры нужен LIGHTSPEED.",
+                "Headset controls require LIGHTSPEED.",
+            ),
             13.,
             SOFT,
             false,
@@ -320,7 +370,7 @@ pub fn sound(
         label(
             ui.painter(),
             o + vec2(0., 260.),
-            "Шумоподавление микрофона",
+            tr("Шумоподавление микрофона", "Microphone noise reduction"),
             15.,
             TEXT,
             true,
@@ -331,7 +381,7 @@ pub fn sound(
         label(
             ui.painter(),
             o + vec2(0., 309.),
-            "Автовыключение",
+            tr("Автовыключение", "Sleep timer"),
             15.,
             TEXT,
             true,
@@ -341,16 +391,19 @@ pub fn sound(
             r,
             DragValue::new(v)
                 .range(0..=255)
-                .suffix(" мин")
+                .suffix(tr(" мин", " min"))
                 .custom_formatter(|n, _| {
                     if n == 0. {
-                        "Выкл.".to_owned()
+                        tr("Выкл.", "Off").to_owned()
                     } else {
                         format!("{}", n as u8)
                     }
                 }),
         )
-        .on_hover_text("Введите время в минутах. Ноль отключает таймер.");
+        .on_hover_text(tr(
+            "Введите время в минутах. Ноль отключает таймер.",
+            "Enter minutes. Zero disables the timer.",
+        ));
     }
 }
 
@@ -368,7 +421,12 @@ fn equalizer(ui: &mut Ui, o: Pos2, w: f32, bands: &mut [i8; 5]) {
     if let Some(i) = group(
         ui,
         box_at(o, 0., 0., w, 30.),
-        &["Ровно", "Бас", "Речь", "Шаги"],
+        &[
+            tr("Ровно", "Flat"),
+            tr("Бас", "Bass"),
+            tr("Речь", "Voice"),
+            tr("Шаги", "Footsteps"),
+        ],
         presets.iter().position(|a| a == bands),
         BLUE,
     ) {
@@ -379,7 +437,16 @@ fn equalizer(ui: &mut Ui, o: Pos2, w: f32, bands: &mut [i8; 5]) {
         label(ui.painter(), o + vec2(0., y), name, 12., MUTED, false);
         line(ui.painter(), o + vec2(31., 0.), w - 31., y);
     }
-    for (i, &name) in ["80", "240", "750", "2,2 к", "6,6 к"].iter().enumerate() {
+    for (i, &name) in [
+        tr("80 Гц", "80 Hz"),
+        tr("240 Гц", "240 Hz"),
+        tr("750 Гц", "750 Hz"),
+        tr("2,2 кГц", "2.2 kHz"),
+        tr("6,6 кГц", "6.6 kHz"),
+    ]
+    .iter()
+    .enumerate()
+    {
         let x = 28. + (w - 31.) * (i as f32 + 0.5) / 5.;
         let v = rail(
             ui,
@@ -400,7 +467,7 @@ fn equalizer(ui: &mut Ui, o: Pos2, w: f32, bands: &mut [i8; 5]) {
         ui.painter().text(
             o + vec2(x, 239.),
             Align2::CENTER_CENTER,
-            format!("{name} Гц"),
+            name,
             font(13., true),
             TEXT,
         );
@@ -408,7 +475,10 @@ fn equalizer(ui: &mut Ui, o: Pos2, w: f32, bands: &mut [i8; 5]) {
     label(
         ui.painter(),
         o + vec2(0., 267.),
-        "Усиление от −12 до +12 дБ  ·  активный слот",
+        tr(
+            "Усиление от −12 до +12 дБ  ·  активный слот",
+            "Gain from −12 to +12 dB  ·  active slot",
+        ),
         13.,
         SOFT,
         false,

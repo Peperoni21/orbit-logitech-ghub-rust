@@ -206,7 +206,7 @@ pub fn battery(p: &Painter, o: Pos2, b: Option<Battery>, color: Color32) {
             "{}%{}",
             b.pct,
             if b.charging {
-                "  ·  Зарядка"
+                tr("  ·  Зарядка", "  ·  Charging")
             } else {
                 ""
             }

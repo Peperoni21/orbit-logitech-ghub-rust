@@ -1,7 +1,15 @@
+use crate::lang::tr;
 mod badge;
 use crate::Battery;
 use badge::Kind;
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
+static CHANGED: AtomicBool = AtomicBool::new(false);
+pub fn take_device_change() -> bool {
+    CHANGED.swap(false, Ordering::Relaxed)
+}
 const DEVICES: [Kind; 2] = [Kind::Mouse, Kind::Headset];
 static LEVELS: Mutex<[Option<Battery>; 2]> = Mutex::new([None, None]);
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -33,7 +41,10 @@ pub fn single() -> Option<Instance> {
             if let Ok(hwnd) = FindWindowW(None, w!("Orbit   /   PRO X")) {
                 show(hwnd)
             } else {
-                notice("Orbit уже работает. Нажмите значок в трее.")
+                notice(tr(
+                    "Orbit уже работает. Нажмите значок в трее.",
+                    "Orbit is already running. Click the tray icon.",
+                ))
             }
             None
         } else {
@@ -65,14 +76,23 @@ unsafe extern "system" fn proc(
     _: usize,
     restart: usize,
 ) -> LRESULT {
+    // Do not block the window procedure while Windows enumerates USB interfaces.
+    if msg == WM_DEVICECHANGE && wp.0 == DBT_DEVNODES_CHANGED as usize {
+        CHANGED.store(true, Ordering::Relaxed);
+    }
     if msg == EVENT {
         match lp.0 as u32 {
             WM_LBUTTONUP => show(hwnd),
             WM_RBUTTONUP => {
                 let mut pos = POINT::default();
                 if let Ok(menu) = CreatePopupMenu() {
-                    let _ = AppendMenuW(menu, MF_STRING, 1, w!("Открыть Orbit"));
-                    let _ = AppendMenuW(menu, MF_STRING, 2, w!("Выйти"));
+                    let _ = AppendMenuW(
+                        menu,
+                        MF_STRING,
+                        1,
+                        &HSTRING::from(tr("Открыть Orbit", "Open Orbit")),
+                    );
+                    let _ = AppendMenuW(menu, MF_STRING, 2, &HSTRING::from(tr("Выйти", "Quit")));
                     let _ = GetCursorPos(&mut pos);
                     let _ = SetForegroundWindow(hwnd);
                     let selection = TrackPopupMenu(
@@ -159,6 +179,12 @@ impl Tray {
     pub fn hide(self) {
         unsafe {
             let _ = ShowWindow(self.hwnd(), SW_HIDE);
+        }
+    }
+    pub fn refresh_language(self) {
+        let levels = LEVELS.lock().map(|x| *x).unwrap_or_default();
+        for (k, b) in DEVICES.into_iter().zip(levels) {
+            self.send(NIM_MODIFY, k, b);
         }
     }
     pub fn update(self, levels: [Option<Battery>; 2]) {

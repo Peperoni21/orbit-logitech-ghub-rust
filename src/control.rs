@@ -1,3 +1,4 @@
+use crate::lang::tr;
 use crate::{audio, headset, mouse, tray::Tray, Battery, Res};
 mod reconnect;
 pub use reconnect::Preferences;
@@ -11,16 +12,29 @@ use std::{
 
 #[derive(Debug, Clone)]
 pub struct Live {
+    pub devices: Res<Vec<crate::discovery::Device>>,
     pub mouse: Res<mouse::Mouse>,
     pub headset: Res<headset::Headset>,
     pub audio: audio::Audio,
 }
 impl Live {
-    pub fn read() -> Self {
+    pub fn read(all_slots: bool) -> Self {
         let audio = audio::read();
-        let headset = headset::read();
-        let mouse = mouse::read();
+        // One Windows HID enumeration per refresh for both drivers and the inventory.
+        let api = hidapi::HidApi::new().map_err(|e| e.to_string());
+        let headset = api
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(headset::read_from);
+        let mouse = api
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(mouse::read_from);
+        let devices = api.map(|api| {
+            crate::discovery::scan(&api, mouse.as_ref().ok(), headset.as_ref().ok(), all_slots)
+        });
         Self {
+            devices,
             audio,
             headset,
             mouse,
@@ -40,7 +54,7 @@ impl Live {
     pub fn tip(&self) -> String {
         let pct = |b: Option<Battery>| {
             b.map(|b| format!("{}%{}", b.pct, if b.charging { " +" } else { "" }))
-                .unwrap_or("нет связи".into())
+                .unwrap_or(tr("нет связи", "offline").into())
         };
         format!(
             "Orbit\nSUPERLIGHT 2    {}\nPRO X 2    {}",
@@ -138,23 +152,28 @@ pub struct Profile {
     pub name: String,
     pub settings: Draft,
 }
-fn config() -> Res<PathBuf> {
+pub(crate) fn config() -> Res<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .map(|p| PathBuf::from(p).join("Orbit").join("profiles.json"))
-        .ok_or("Недоступен LOCALAPPDATA".into())
+        .ok_or(tr("Недоступен LOCALAPPDATA", "LOCALAPPDATA is unavailable").into())
 }
 pub fn load() -> Res<Vec<Profile>> {
     let path = config()?;
     if !path.exists() {
         return Ok(vec![]);
     }
-    serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
-        .map_err(|_| "Ошибка чтения profiles.json".into())
+    serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?).map_err(|_| {
+        tr(
+            "Ошибка чтения profiles.json",
+            "Could not read profiles.json",
+        )
+        .into()
+    })
 }
 pub fn save(profiles: &[Profile]) -> Res<()> {
     store(config()?, profiles)
 }
-fn store<T: Serialize + ?Sized>(path: PathBuf, profiles: &T) -> Res<()> {
+pub(crate) fn store<T: Serialize + ?Sized>(path: PathBuf, profiles: &T) -> Res<()> {
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("tmp");
     let bytes = serde_json::to_vec_pretty(profiles).map_err(|e| e.to_string())?;
@@ -176,8 +195,13 @@ impl Recovery {
         if !path.exists() {
             return Ok(Self::default());
         }
-        serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
-            .map_err(|_| "Ошибка чтения recovery.json".into())
+        serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?).map_err(|_| {
+            tr(
+                "Ошибка чтения recovery.json",
+                "Could not read recovery.json",
+            )
+            .into()
+        })
     }
     pub fn record(&mut self, old: Draft, task: Task) {
         match task {
@@ -206,6 +230,8 @@ impl Recovery {
 #[derive(Clone, Copy)]
 pub enum Task {
     Scan,
+    // A full read-only inventory scan never applies reconnect settings.
+    Read,
     Remember(Preferences),
     Mouse(mouse::Settings),
     Onboard,
@@ -241,14 +267,14 @@ impl Worker {
                     Ok(task) => task,
                 };
                 let mut result = match task {
-                    Task::Scan => Ok(()),
+                    Task::Scan | Task::Read => Ok(()),
                     Task::Remember(new) => new.save().map(|()| prefs = new),
                     Task::Mouse(w) => session.apply(w),
                     Task::Onboard => session.restore(),
                     Task::Sound { draft, old } => draft.apply_sound(old),
                     Task::Exit => break,
                 };
-                let mut live = Live::read();
+                let mut live = Live::read(matches!(task, Task::Read));
                 if matches!(task, Task::Scan) {
                     result = if let Some(e) = startup_error.take() {
                         Err(e)
@@ -262,7 +288,9 @@ impl Worker {
                         result = prefs.save()
                     }
                 }
-                links = reconnect::Links::from_live(&live);
+                if !matches!(task, Task::Read) {
+                    links = reconnect::Links::from_live(&live);
+                }
                 if let Some(t) = tray {
                     t.update([
                         live.mouse.as_ref().ok().and_then(|m| m.battery),
@@ -306,7 +334,8 @@ impl Worker {
     pub fn stop(&mut self) -> Res<()> {
         let _ = self.tx.send(Task::Exit);
         if let Some(t) = self.join.take() {
-            t.join().map_err(|_| "Сбой фоновой задачи")??
+            t.join()
+                .map_err(|_| tr("Сбой фоновой задачи", "Background task failed"))??
         }
         Ok(())
     }

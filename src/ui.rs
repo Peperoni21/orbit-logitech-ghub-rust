@@ -1,3 +1,4 @@
+use crate::lang::tr;
 use crate::{
     control::*,
     tray::{self, Tray},
@@ -5,6 +6,7 @@ use crate::{
 };
 use egui::*;
 mod art;
+mod devices;
 mod panels;
 mod widgets;
 pub use art::icon;
@@ -87,17 +89,18 @@ pub struct Orbit {
     recovery: Recovery,
     disconnected: Draft,
     recovery_error: Option<String>,
-    busy: bool,
+    pending: Option<Task>,
     split: bool,
     eq: bool,
     modal: bool,
+    inventory: bool,
+    copied: bool,
     profiles: Vec<Profile>,
     name: String,
     save_error: Option<String>,
     message: String,
     warning: bool,
     confirm: Option<usize>,
-    action: bool,
 }
 impl Orbit {
     pub fn start(ctx: &Context, win: std::sync::Arc<winit::window::Window>) -> Self {
@@ -117,41 +120,46 @@ impl Orbit {
             recovery: recovery.unwrap_or_default(),
             disconnected: Draft::default(),
             recovery_error,
-            busy: true,
+            pending: Some(Task::Scan),
             split: false,
             eq: false,
             modal: false,
+            inventory: false,
+            copied: false,
             profiles: data.unwrap_or_default(),
             name: String::new(),
             save_error,
             message: String::new(),
             warning: false,
             confirm: None,
-            action: false,
         }
     }
     pub fn has_tray(&self) -> bool {
         self.tray.is_some()
     }
     fn run(&mut self, task: Task) {
-        if self.busy {
+        if self.pending.is_some() {
             return;
         }
-        if !matches!(task, Task::Scan | Task::Exit | Task::Remember(_)) {
+        if !matches!(
+            task,
+            Task::Scan | Task::Read | Task::Exit | Task::Remember(_)
+        ) {
             let live = self.live.as_ref().map(Live::values).unwrap_or_default();
             self.recovery.record(live, task);
             if self.recovery_error.is_none() {
                 self.recovery_error = self.recovery.save().err();
             }
         }
-        self.busy = self.worker.tx.send(task).is_ok();
-        self.action = !matches!(task, Task::Scan);
-        if !self.busy {
+        if self.worker.tx.send(task).is_ok() {
+            self.pending = Some(task);
+        } else {
             self.warning = true;
-            self.message = "Ошибка фоновой задачи".into()
+            self.message = tr("Ошибка фоновой задачи", "Background task failed").into()
         }
     }
     fn accept(&mut self, update: Update) {
+        self.copied = false;
         self.prefs = update.prefs;
         let old = self.live.as_ref().map(Live::values).unwrap_or_default();
         let original = update.live.values();
@@ -173,25 +181,48 @@ impl Orbit {
                 }
             }
         }
+        // Show the inventory on first launch even with neither PRO X model.
+        // A subsequent background scan must never open a popup.
+        if self.live.is_none()
+            && original == Draft::default()
+            && update
+                .live
+                .devices
+                .as_ref()
+                .is_ok_and(|list| list.iter().any(|d| !d.is_virtual()))
+        {
+            self.inventory = true;
+        }
         self.live = Some(update.live);
-        if self.action && matches!(update.task, Task::Scan) {
+        if self.pending.is_some_and(|t| !matches!(t, Task::Scan))
+            && matches!(update.task, Task::Scan)
+        {
             return;
         }
-        if self.busy || update.result.is_err() || !matches!(update.task, Task::Scan) {
+        if self.pending.is_some() || update.result.is_err() || !matches!(update.task, Task::Scan) {
             self.warning = update.result.is_err();
             self.message = match update.result {
                 Ok(()) => match update.task {
-                    Task::Scan => "Данные обновлены".into(),
-                    Task::Remember(_) => "Параметры восстановления сохранены".into(),
-                    Task::Mouse(_) => "Параметры мыши подтверждены".into(),
-                    Task::Onboard => "Встроенный профиль восстановлен".into(),
-                    _ => "Изменения звука подтверждены".into(),
+                    Task::Scan | Task::Read => tr("Данные обновлены", "Devices refreshed").into(),
+                    Task::Remember(_) => tr(
+                        "Параметры восстановления сохранены",
+                        "Restore options saved",
+                    )
+                    .into(),
+                    Task::Mouse(_) => {
+                        tr("Параметры мыши подтверждены", "Mouse settings confirmed").into()
+                    }
+                    Task::Onboard => tr(
+                        "Встроенный профиль восстановлен",
+                        "Onboard profile restored",
+                    )
+                    .into(),
+                    _ => tr("Изменения звука подтверждены", "Audio changes confirmed").into(),
                 },
-                Err(e) => format!("{e} · проверьте значения"),
+                Err(e) => tr_format!("{e} · проверьте значения", "{e} · check settings"),
             };
         }
-        self.busy = false;
-        self.action = false;
+        self.pending = None;
     }
     fn profiles(&mut self, ctx: &Context) {
         let mut close = false;
@@ -202,7 +233,7 @@ impl Orbit {
         let result = modal.show(ctx, |ui| {
             ui.set_width(410.);
             ui.spacing_mut().item_spacing = vec2(9., 10.);
-            ui.heading("Профили");
+            ui.heading(tr("Профили", "Profiles"));
             let live = self.live.as_ref().map(Live::values).unwrap_or_default();
             let radio = live.mouse.filter(|_| {
                 self.live
@@ -212,12 +243,23 @@ impl Orbit {
             let mut next = self.prefs;
             let mut hz = next.radio_hz.is_some();
             let mut eq = next.eq.is_some();
-            ui.label(RichText::new("Восстановление при запуске и подключении").strong());
-            ui.add_enabled_ui(!self.busy, |ui| {
+            ui.label(
+                RichText::new(tr(
+                    "Восстановление при запуске и подключении",
+                    "Restore on startup and reconnect",
+                ))
+                .strong(),
+            );
+            ui.add_enabled_ui(self.pending.is_none(), |ui| {
                 let caption = next
                     .radio_hz
-                    .map(|v| format!("Частота LIGHTSPEED  ·  {v} Гц"))
-                    .unwrap_or("Частота LIGHTSPEED".into());
+                    .map(|v| {
+                        tr_format!(
+                            "Частота LIGHTSPEED  ·  {v} Гц",
+                            "LIGHTSPEED rate  ·  {v} Hz"
+                        )
+                    })
+                    .unwrap_or(tr("Частота LIGHTSPEED", "LIGHTSPEED rate").into());
                 if ui
                     .add_enabled(hz || radio.is_some(), Checkbox::new(&mut hz, caption))
                     .changed()
@@ -227,7 +269,7 @@ impl Orbit {
                 if ui
                     .add_enabled(
                         eq || live.hardware.eq.is_some(),
-                        Checkbox::new(&mut eq, "Эквалайзер PRO X 2"),
+                        Checkbox::new(&mut eq, tr("Эквалайзер PRO X 2", "PRO X 2 equalizer")),
                     )
                     .changed()
                 {
@@ -237,20 +279,32 @@ impl Orbit {
             if next != self.prefs {
                 self.run(Task::Remember(next))
             }
-            ui.label(RichText::new("Запоминаются только подтверждённые значения.").color(SOFT));
+            ui.label(
+                RichText::new(tr(
+                    "Запоминаются только подтверждённые значения.",
+                    "Only confirmed values are saved.",
+                ))
+                .color(SOFT),
+            );
             ui.separator();
-            let note = "После загрузки примените параметры для каждого устройства.";
+            let note = tr(
+                "После загрузки примените параметры для каждого устройства.",
+                "Review the loaded settings and apply them to each device.",
+            );
             ui.label(RichText::new(note).color(SOFT));
             ui.add_space(4.);
             let mut selected = None;
             if self.recovery.before != Draft::default()
                 || self.recovery.requested != Draft::default()
             {
-                ui.label("Восстановление");
+                ui.label(tr("Восстановление", "Recovery"));
                 ui.horizontal(|ui| {
                     for (label, draft) in [
-                        ("До изменений", self.recovery.before),
-                        ("Последняя отправка", self.recovery.requested),
+                        (tr("До изменений", "Before changes"), self.recovery.before),
+                        (
+                            tr("Последняя отправка", "Last sent"),
+                            self.recovery.requested,
+                        ),
                     ] {
                         if ui
                             .add_enabled(
@@ -265,9 +319,12 @@ impl Orbit {
                 });
             }
             if let Some(e) = &self.recovery_error {
-                ui.colored_label(AMBER, format!("Резервная копия недоступна. {e}"));
+                ui.colored_label(
+                    AMBER,
+                    tr_format!("Резервная копия недоступна. {e}", "Backup unavailable. {e}"),
+                );
             }
-            ui.label("Мои профили");
+            ui.label(tr("Мои профили", "My profiles"));
             ScrollArea::vertical().max_height(150.).show(ui, |ui| {
                 let mut delete = None;
                 for (i, p) in self.profiles.iter().enumerate() {
@@ -279,9 +336,9 @@ impl Orbit {
                             .add_sized(
                                 [120., 35.],
                                 Button::new(if self.confirm == Some(i) {
-                                    "Подтвердить"
+                                    tr("Подтвердить", "Confirm")
                                 } else {
-                                    "Удалить"
+                                    tr("Удалить", "Delete")
                                 }),
                             )
                             .clicked()
@@ -309,7 +366,10 @@ impl Orbit {
                 self.disconnected = Draft::default();
                 self.draft.overlay(draft);
                 self.split = self.draft.mouse.is_some_and(|s| s.x != s.y);
-                self.message = format!("«{name}» загружено для просмотра");
+                self.message = tr_format!(
+                    "«{name}» загружено для просмотра",
+                    "Loaded “{name}” for review"
+                );
                 self.warning = false;
                 self.name = if self.profiles.iter().any(|p| p.name == name) {
                     name
@@ -319,12 +379,12 @@ impl Orbit {
                 close = true;
             }
             ui.separator();
-            ui.label("Текущие параметры");
+            ui.label(tr("Текущие параметры", "Current settings"));
             ui.add_sized(
                 [410., 36.],
                 TextEdit::singleline(&mut self.name)
                     .char_limit(26)
-                    .hint_text("Название профиля"),
+                    .hint_text(tr("Название профиля", "Profile name")),
             );
             let name = self.name.trim();
             let index = self.profiles.iter().position(|p| p.name == name);
@@ -338,9 +398,9 @@ impl Orbit {
                     .add_enabled(
                         enabled,
                         Button::new(if index.is_some() {
-                            "Обновить профиль"
+                            tr("Обновить профиль", "Update profile")
                         } else {
-                            "Сохранить профиль"
+                            tr("Сохранить профиль", "Save profile")
                         })
                         .min_size(vec2(205., 36.)),
                     )
@@ -359,14 +419,18 @@ impl Orbit {
                     match save(&list) {
                         Ok(()) => {
                             self.profiles = list;
-                            self.message = format!("Профиль «{name}» сохранён");
+                            self.message =
+                                tr_format!("Профиль «{name}» сохранён", "Saved profile “{name}”");
                             self.warning = false;
                             close = true
                         }
                         Err(e) => self.save_error = Some(e),
                     }
                 }
-                if ui.add_sized([120., 36.], Button::new("Закрыть")).clicked() {
+                if ui
+                    .add_sized([120., 36.], Button::new(tr("Закрыть", "Close")))
+                    .clicked()
+                {
                     close = true
                 }
             });
@@ -380,11 +444,63 @@ impl Orbit {
         let p = ui.painter().clone();
         art::logo(&p, o + vec2(20., 40.));
         label(&p, o + vec2(51., 38.), "Orbit", 28., TEXT, true);
-        label(&p, o + vec2(141., 41.), "Устройства", 15., MUTED, false);
+        let list = self.live.as_ref().and_then(|l| l.devices.as_ref().ok());
+        let title = match list {
+            Some(devices) => format!("{}  ·  {}", tr("Устройства", "Devices"), devices.len()),
+            None => tr("Устройства", "Devices").to_owned(),
+        };
+        let accent = if list.is_some_and(|l| l.iter().any(|d| !d.managed && !d.is_virtual())) {
+            LIME
+        } else {
+            BLUE
+        };
+        if button(
+            ui,
+            box_at(o, 141., 22., 148., 36.),
+            &title,
+            FILL,
+            accent,
+            true,
+        ) {
+            self.inventory = true;
+            self.copied = false;
+            self.run(Task::Read);
+        }
+        if button(
+            ui,
+            box_at(o, w - 406., 22., 60., 36.),
+            tr("EN", "RU"),
+            FILL,
+            SOFT,
+            self.pending.is_none(),
+        ) {
+            match crate::lang::switch() {
+                Ok(()) => {
+                    if let Some(tray) = self.tray {
+                        tray.refresh_language();
+                    }
+                    self.run(Task::Read);
+                }
+                Err(e) => {
+                    self.warning = true;
+                    self.message = tr_format!(
+                        "Не удалось сохранить язык. {e}",
+                        "Could not save language. {e}"
+                    );
+                }
+            }
+        }
         let mut x = w;
         if let Some(t) = self.tray {
             x -= 90.;
-            if button(ui, box_at(o, x, 22., 90., 36.), "В трей", FILL, SOFT, true) {
+            if button(
+                ui,
+                box_at(o, x, 22., 90., 36.),
+                tr("В трей", "To tray"),
+                FILL,
+                SOFT,
+                true,
+            ) {
                 t.hide()
             }
             x -= 10.;
@@ -392,20 +508,20 @@ impl Orbit {
         if button(
             ui,
             box_at(o, x - 109., 22., 109., 36.),
-            "Обновить",
+            tr("Обновить", "Refresh"),
             FILL,
             SOFT,
-            !self.busy,
+            self.pending.is_none(),
         ) {
             self.run(Task::Scan)
         }
         if button(
             ui,
             box_at(o, x - 236., 22., 117., 36.),
-            "Профили",
+            tr("Профили", "Profiles"),
             FILL,
             TEXT,
-            !self.busy,
+            self.pending.is_none(),
         ) {
             self.modal = true
         }
@@ -419,9 +535,9 @@ impl Orbit {
         let mouse = self.live.as_ref().and_then(|l| l.mouse.as_ref().ok());
         let pending = self.live.is_none();
         let note = if pending {
-            "Поиск устройства…"
+            tr("Поиск устройства…", "Searching…")
         } else {
-            "Нет связи"
+            tr("Нет связи", "Offline")
         };
         panels::header(
             ui,
@@ -430,10 +546,16 @@ impl Orbit {
             mouse.and_then(|m| m.battery),
             mouse
                 .map(|m| match (m.usb, m.onboard) {
-                    (true, true) => "USB   /   Встроенный профиль",
-                    (true, false) => "USB   /   Программный режим",
-                    (false, true) => "LIGHTSPEED   /   Встроенный профиль",
-                    (false, false) => "LIGHTSPEED   /   Программный режим",
+                    (true, true) => tr("USB   /   Встроенный профиль", "USB   /   Onboard profile"),
+                    (true, false) => tr("USB   /   Программный режим", "USB   /   Software mode"),
+                    (false, true) => tr(
+                        "LIGHTSPEED   /   Встроенный профиль",
+                        "LIGHTSPEED   /   Onboard profile",
+                    ),
+                    (false, false) => tr(
+                        "LIGHTSPEED   /   Программный режим",
+                        "LIGHTSPEED   /   Software mode",
+                    ),
                 })
                 .unwrap_or(note),
             mouse.is_some(),
@@ -447,7 +569,7 @@ impl Orbit {
             if hs.is_some() {
                 "LIGHTSPEED"
             } else if old.audio.output.is_some() {
-                "Только звук Windows"
+                tr("Только звук Windows", "Windows audio only")
             } else {
                 note
             },
@@ -455,7 +577,7 @@ impl Orbit {
         );
         let mut cmd = None;
         ui.scope_builder(UiBuilder::new().max_rect(left), |ui| {
-            if self.busy {
+            if self.pending.is_some() {
                 ui.disable()
             }
             if let (Some(m), Some(s)) = (mouse, self.draft.mouse.as_mut()) {
@@ -464,10 +586,10 @@ impl Orbit {
                     && button(
                         ui,
                         box_at(a, 0., 346., width * 0.45, 42.),
-                        "К памяти мыши",
+                        tr("К памяти мыши", "Onboard mode"),
                         FILL,
                         SOFT,
-                        !self.busy,
+                        self.pending.is_none(),
                     )
                 {
                     cmd = Some(Task::Onboard)
@@ -478,14 +600,14 @@ impl Orbit {
                     .as_ref()
                     .and_then(|l| l.mouse.as_ref().err())
                     .map(String::as_str)
-                    .unwrap_or("Читаю параметры сенсора…");
+                    .unwrap_or(tr("Читаю параметры сенсора…", "Reading sensor settings…"));
                 panels::empty(
                     ui,
                     a,
                     if pending {
-                        "Подключение"
+                        tr("Подключение", "Connecting")
                     } else {
-                        "Мышь недоступна"
+                        tr("Мышь недоступна", "Mouse unavailable")
                     },
                     why,
                 )
@@ -500,19 +622,19 @@ impl Orbit {
                 ui,
                 box_at(a, width - width_btn, 346., width_btn, 42.),
                 if edited {
-                    "Применить к мыши"
+                    tr("Применить к мыши", "Apply to mouse")
                 } else {
-                    "Нет изменений"
+                    tr("Нет изменений", "No changes")
                 },
                 LIME,
                 BG,
-                edited && !self.busy,
+                edited && self.pending.is_none(),
             ) {
                 cmd = self.draft.mouse.map(Task::Mouse)
             }
         });
         ui.scope_builder(UiBuilder::new().max_rect(right_card), |ui| {
-            if self.busy {
+            if self.pending.is_some() {
                 ui.disable()
             }
             if !pending && (old.hardware != Default::default() || old.audio != Default::default()) {
@@ -530,14 +652,14 @@ impl Orbit {
                     .as_ref()
                     .and_then(|l| l.headset.as_ref().err())
                     .map(String::as_str)
-                    .unwrap_or("Читаю параметры звука…");
+                    .unwrap_or(tr("Читаю параметры звука…", "Reading audio settings…"));
                 panels::empty(
                     ui,
                     b,
                     if pending {
-                        "Подключение"
+                        tr("Подключение", "Connecting")
                     } else {
-                        "Гарнитура недоступна"
+                        tr("Гарнитура недоступна", "Headset unavailable")
                     },
                     why,
                 );
@@ -547,13 +669,13 @@ impl Orbit {
                 ui,
                 box_at(b, 0., 346., width, 42.),
                 if edited {
-                    "Применить к гарнитуре"
+                    tr("Применить к гарнитуре", "Apply to headset")
                 } else {
-                    "Нет изменений"
+                    tr("Нет изменений", "No changes")
                 },
                 BLUE,
                 BG,
-                edited && !self.busy,
+                edited && self.pending.is_none(),
             ) {
                 cmd = Some(Task::Sound {
                     draft: self.draft,
@@ -565,18 +687,18 @@ impl Orbit {
             self.run(cmd)
         }
         let dirty = self.draft != old;
-        let message = if self.busy {
-            if self.action {
-                "Применяю и проверяю…"
+        let message = if let Some(task) = self.pending {
+            if !matches!(task, Task::Scan | Task::Read) {
+                tr("Применяю и проверяю…", "Applying and verifying…")
             } else {
-                "Читаю данные устройств…"
+                tr("Читаю данные устройств…", "Reading devices…")
             }
         } else {
             self.message.as_str()
         };
-        let ink = if !self.busy && self.warning {
+        let ink = if self.pending.is_none() && self.warning {
             AMBER
-        } else if self.busy {
+        } else if self.pending.is_some() {
             BLUE
         } else {
             LIME
@@ -592,11 +714,11 @@ impl Orbit {
             if ink == AMBER { ink } else { SOFT },
             false,
         );
-        if dirty && !self.busy {
+        if dirty && self.pending.is_none() {
             if button(
                 ui,
                 box_at(o, w - 197., 661., 197., 32.),
-                "Отменить правки",
+                tr("Отменить правки", "Discard edits"),
                 FILL,
                 SOFT,
                 true,
@@ -604,11 +726,17 @@ impl Orbit {
                 self.draft = old;
                 self.disconnected = Draft::default();
                 self.split = old.mouse.is_some_and(|s| s.x != s.y);
-                self.message = "Правки отменены".into();
+                self.message = tr("Правки отменены", "Edits discarded").into();
                 self.warning = false;
             }
         } else {
-            right(&p, o + vec2(w, 677.), "Автообновление  ·  60 с", 13., MUTED)
+            right(
+                &p,
+                o + vec2(w, 677.),
+                tr("Автообновление  ·  60 с", "Auto-refresh  ·  60 s"),
+                13.,
+                MUTED,
+            )
         }
     }
 }
@@ -617,6 +745,13 @@ impl Orbit {
         let update = self.worker.latest.lock().unwrap().take();
         if let Some(update) = update {
             self.accept(update)
+        }
+        if !self.modal && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::F5)) {
+            self.run(if self.inventory {
+                Task::Read
+            } else {
+                Task::Scan
+            });
         }
         CentralPanel::default()
             .frame(Frame::NONE.fill(BG))
@@ -632,11 +767,19 @@ impl Orbit {
             });
         if self.modal {
             self.profiles(ctx)
+        } else if self.inventory {
+            self.devices(ctx)
         }
+    }
+    pub fn connection_changed(&self) {
+        let _ = self.worker.tx.send(Task::Scan);
     }
     pub fn on_exit(&mut self) {
         if let Err(e) = self.worker.stop() {
-            tray::notice(&format!("Ошибка при завершении работы. {e}"))
+            tray::notice(&tr_format!(
+                "Ошибка при завершении работы. {e}",
+                "Could not exit cleanly. {e}"
+            ))
         }
         if let Some(t) = self.tray {
             t.remove()
@@ -740,4 +883,25 @@ fn sleep_and_wake_keep_eq_edit_but_not_stale_timer() {
     assert_eq!(restored.hardware.eq, draft.hardware.eq);
     assert_eq!(restored.hardware.sleep, Some(20));
     assert_eq!(held, blank)
+}
+
+#[test]
+fn read_only_scans_preserve_manual_edits() {
+    let mut before = Draft::default();
+    before.hardware.eq = Some([0; 5]);
+    before.hardware.sleep = Some(15);
+    let mut pending = before;
+    pending.hardware.eq = Some([2, 0, 1, 2, 0]);
+    let mut current = before;
+    current.hardware.sleep = Some(25);
+    let after = refresh_draft(
+        pending,
+        before,
+        current,
+        Task::Read,
+        true,
+        &mut Draft::default(),
+    );
+    assert_eq!(after.hardware.eq, pending.hardware.eq);
+    assert_eq!(after.hardware.sleep, current.hardware.sleep);
 }

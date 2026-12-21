@@ -1,4 +1,5 @@
 //! Five peak filters, two sampling rates. Only target the active slot (0).
+use crate::lang::tr;
 use crate::Res;
 pub const HZ: [u16; 5] = [80, 240, 750, 2200, 6600];
 pub struct Bands {
@@ -7,7 +8,7 @@ pub struct Bands {
 }
 impl Bands {
     pub fn decode(bytes: &[u8]) -> Res<Self> {
-        let error = "Неизвестный формат полос EQ";
+        let error = tr("Неизвестный формат полос EQ", "Unknown EQ band format");
         if bytes.len() != 22 || bytes[1] != 5 {
             return Err(error.into());
         }
@@ -31,7 +32,7 @@ impl Bands {
         let mut buf = vec![0, 5];
         for (i, &g) in gains.iter().enumerate() {
             if !(-12..=12).contains(&g) {
-                return Err("EQ за пределами ±12 дБ".into());
+                return Err(tr("EQ за пределами ±12 дБ", "EQ outside ±12 dB").into());
             }
             buf.extend(HZ[i].to_be_bytes());
             buf.extend([g as u8, self.q[i]]);

@@ -1,8 +1,12 @@
 #![windows_subsystem = "windows"]
+#[macro_use]
+mod lang;
 mod audio;
 mod control;
 mod desktop;
+mod discovery;
 mod headset;
+mod hidpp;
 mod mouse;
 mod tray;
 mod ui;
@@ -25,14 +29,38 @@ impl Battery {
 }
 
 fn main() {
-    if std::env::args_os().nth(1).is_some_and(|s| s == "--status") {
-        let live = control::Live::read();
+    lang::init();
+    let mode = std::env::args_os().nth(1);
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--devices")) {
+        match control::Live::read(true).devices {
+            Ok(devices) => {
+                print!("{}", discovery::report(&devices));
+                for device in devices {
+                    println!("{}  {}", device.category(), device.name);
+                    for peer in device.peers {
+                        println!(
+                            "  {}  {}",
+                            peer.name,
+                            peer.battery.map(discovery::charge).unwrap_or_default()
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if mode.is_some_and(|s| s == "--status") {
+        let live = control::Live::read(false);
         println!("{}\n{:#?}", live.tip(), live.values());
         if let Err(e) = live.mouse {
-            println!("Mouse: {e}")
+            println!("{}: {e}", lang::tr("Мышь", "Mouse"))
         }
         if let Err(e) = live.headset {
-            println!("Headset: {e}")
+            println!("{}: {e}", lang::tr("Гарнитура", "Headset"))
         }
         return;
     }
