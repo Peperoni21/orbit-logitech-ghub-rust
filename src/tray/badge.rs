@@ -34,7 +34,7 @@ impl Kind {
                 )
             })
             .unwrap_or_else(|| tr("заряд недоступен", "battery unavailable").into());
-        format!("{title}  ·  {info}\nOrbit")
+        format!("{title}  ·  {info}\nR HUB")
     }
 }
 fn light_taskbar() -> bool {

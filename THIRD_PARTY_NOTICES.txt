@@ -1,4 +1,4 @@
-Third-party notices for Orbit · Windows x86_64
+Third-party notices for R HUB · Windows x86_64
 Each dependency is available under its own license terms. The list includes the SPDX expressions from Cargo. Where upstream packages omit copies of dual-license texts, the Apache-2.0 option is used for ecolor, egui, egui-winit, emath, epaint, profiling and constify. The enclosed Boost license also applies to clipboard-win.
 Original crate archives can be retrieved from https://crates.io/crates/NAME/VERSION using the names and versions below. Cargo.lock records the checksums.
 

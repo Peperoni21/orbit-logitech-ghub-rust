@@ -57,7 +57,7 @@ impl Live {
                 .unwrap_or(tr("нет связи", "offline").into())
         };
         format!(
-            "Orbit\nSUPERLIGHT 2    {}\nPRO X 2    {}",
+            "R HUB\nSUPERLIGHT 2    {}\nPRO X 2    {}",
             pct(self.mouse.as_ref().ok().and_then(|m| m.battery)),
             pct(self.headset.as_ref().ok().map(|h| h.battery))
         )
@@ -153,13 +153,29 @@ pub struct Profile {
     pub settings: Draft,
 }
 pub(crate) fn config() -> Res<PathBuf> {
+    Ok(data_root()?.join("R HUB").join("profiles.json"))
+}
+fn data_root() -> Res<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
-        .map(|p| PathBuf::from(p).join("Orbit").join("profiles.json"))
+        .map(PathBuf::from)
         .ok_or(tr("Недоступен LOCALAPPDATA", "LOCALAPPDATA is unavailable").into())
 }
+// Read the old file only until this user first saves a new copy. No changes
+// are written back to Orbit and a corrupt new file never reverts silently.
+fn existing(root: &std::path::Path, name: &str) -> Res<PathBuf> {
+    let path = root.join("R HUB").join(name);
+    if path.try_exists().map_err(|e| e.to_string())? {
+        Ok(path)
+    } else {
+        Ok(root.join("Orbit").join(name))
+    }
+}
+pub(crate) fn saved_path(name: &str) -> Res<PathBuf> {
+    existing(&data_root()?, name)
+}
 pub fn load() -> Res<Vec<Profile>> {
-    let path = config()?;
-    if !path.exists() {
+    let path = saved_path("profiles.json")?;
+    if !path.try_exists().map_err(|e| e.to_string())? {
         return Ok(vec![]);
     }
     serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?).map_err(|_| {
@@ -191,8 +207,8 @@ pub struct Recovery {
 }
 impl Recovery {
     pub fn load() -> Res<Self> {
-        let path = config()?.with_file_name("recovery.json");
-        if !path.exists() {
+        let path = saved_path("recovery.json")?;
+        if !path.try_exists().map_err(|e| e.to_string())? {
             return Ok(Self::default());
         }
         serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?).map_err(|_| {
@@ -254,76 +270,127 @@ impl Worker {
         let (tx, rx) = mpsc::channel();
         let latest = Arc::new(Mutex::new(None));
         let out = latest.clone();
-        let join = thread::spawn(move || {
-            let mut session = mouse::Session::default();
-            let mut links = reconnect::Links::default();
-            let initial = Preferences::load();
-            let mut startup_error = initial.as_ref().err().cloned();
-            let mut prefs = initial.unwrap_or_default();
-            loop {
-                let task = match rx.recv_timeout(Duration::from_secs(60)) {
-                    Err(mpsc::RecvTimeoutError::Disconnected) | Ok(Task::Exit) => break,
-                    Err(mpsc::RecvTimeoutError::Timeout) => Task::Scan,
-                    Ok(task) => task,
-                };
-                let mut result = match task {
-                    Task::Scan | Task::Read => Ok(()),
-                    Task::Remember(new) => new.save().map(|()| prefs = new),
-                    Task::Mouse(w) => session.apply(w),
-                    Task::Onboard => session.restore(),
-                    Task::Sound { draft, old } => draft.apply_sound(old),
-                    Task::Exit => break,
-                };
-                let mut live = Live::read(matches!(task, Task::Read));
-                if matches!(task, Task::Scan) {
-                    result = if let Some(e) = startup_error.take() {
-                        Err(e)
-                    } else {
-                        links.restore(prefs, &mut live, &mut session)
+        let join = thread::Builder::new()
+            .name("devices".into())
+            .spawn(move || {
+                let mut alerts = crate::options::Alerts::default();
+                let mut connected = None;
+                let mut session = mouse::Session::default();
+                let mut links = reconnect::Links::default();
+                let initial = Preferences::load();
+                let mut startup_error = initial.as_ref().err().cloned();
+                let mut prefs = initial.unwrap_or_default();
+                loop {
+                    let task = match rx.recv_timeout(Duration::from_secs(60)) {
+                        Err(mpsc::RecvTimeoutError::Disconnected) | Ok(Task::Exit) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => Task::Scan,
+                        Ok(task) => task,
                     };
-                } else if result.is_ok() {
-                    let previous = prefs;
-                    prefs.after_success(task, &live);
-                    if prefs != previous {
-                        result = prefs.save()
+                    let label = match task {
+                        Task::Mouse(_) => "mouse: apply",
+                        Task::Sound { .. } => "sound: apply",
+                        Task::Onboard => "mouse: onboard",
+                        Task::Remember(_) => "reconnect: preferences",
+                        Task::Scan => "devices: scan",
+                        Task::Read => "devices: inventory",
+                        Task::Exit => break,
+                    };
+                    if !matches!(task, Task::Scan) {
+                        crate::diagnostics::event(label);
                     }
-                }
-                if !matches!(task, Task::Read) {
-                    links = reconnect::Links::from_live(&live);
-                }
-                if let Some(t) = tray {
-                    t.update([
-                        live.mouse.as_ref().ok().and_then(|m| m.battery),
-                        live.headset.as_ref().ok().map(|h| h.battery),
-                    ])
-                }
-                let mut slot = out.lock().unwrap();
-                // Bound the queue while the window is hidden and preserve action results.
-                if !matches!(task, Task::Scan)
-                    || slot
-                        .as_ref()
-                        .is_none_or(|u: &Update| matches!(u.task, Task::Scan))
-                {
-                    *slot = Some(Update {
-                        live,
-                        task,
-                        result,
-                        prefs,
-                    })
-                } else if let Some(last) = slot.as_mut() {
-                    // While hidden, keep the pending confirmation but refresh the readings.
-                    last.live = live;
-                    last.prefs = prefs;
+                    // A failed driver call must never be retried as a second write.
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut result = match task {
+                            Task::Scan | Task::Read => Ok(()),
+                            Task::Remember(new) => new.save().map(|()| prefs = new),
+                            Task::Mouse(w) => session.apply(w),
+                            Task::Onboard => session.restore(),
+                            Task::Sound { draft, old } => draft.apply_sound(old),
+                            Task::Exit => unreachable!(),
+                        };
+                        let mut live = Live::read(matches!(task, Task::Read));
+                        if matches!(task, Task::Scan) {
+                            result = if let Some(e) = startup_error.take() {
+                                Err(e)
+                            } else {
+                                links.restore(prefs, &mut live, &mut session)
+                            };
+                        } else if result.is_ok() {
+                            let previous = prefs;
+                            prefs.after_success(task, &live);
+                            if prefs != previous {
+                                result = prefs.save()
+                            }
+                        }
+                        if !matches!(task, Task::Read) {
+                            links = reconnect::Links::from_live(&live);
+                        }
+                        (live, result)
+                    }));
+                    let (live, result) = outcome.unwrap_or_else(|_| {
+                        session = mouse::Session::default();
+                        let error = tr(
+                            "Сбой чтения. Обновите устройства",
+                            "Device task failed. Refresh to retry",
+                        )
+                        .to_owned();
+                        let failed = Live {
+                            devices: Err(error.clone()),
+                            mouse: Err(error.clone()),
+                            headset: Err(error.clone()),
+                            audio: Default::default(),
+                        };
+                        (failed, Err(error))
+                    });
+                    let status = (live.mouse.is_ok(), live.headset.is_ok());
+                    if connected != Some(status) {
+                        crate::diagnostics::event(&format!(
+                            "devices: mouse={} headset={}",
+                            status.0, status.1
+                        ));
+                        connected = Some(status)
+                    }
                     if result.is_err() {
-                        last.result = result;
+                        crate::diagnostics::event(&format!("{label} failed"))
+                    } else if !matches!(task, Task::Scan) {
+                        crate::diagnostics::event("operation: ok")
                     }
+                    if let Some(t) = tray {
+                        let levels = [
+                            live.mouse.as_ref().ok().and_then(|m| m.battery),
+                            live.headset.as_ref().ok().map(|h| h.battery),
+                        ];
+                        t.update(levels);
+                        t.notify_low(levels, alerts.check(levels));
+                    }
+                    let mut slot = out.lock().unwrap_or_else(|e| e.into_inner());
+                    // Bound the queue while the window is hidden and preserve action results.
+                    if !matches!(task, Task::Scan)
+                        || slot
+                            .as_ref()
+                            .is_none_or(|u: &Update| matches!(u.task, Task::Scan))
+                    {
+                        *slot = Some(Update {
+                            live,
+                            task,
+                            result,
+                            prefs,
+                        })
+                    } else if let Some(last) = slot.as_mut() {
+                        // While hidden, keep the pending confirmation but refresh the readings.
+                        last.live = live;
+                        last.prefs = prefs;
+                        if result.is_err() {
+                            last.result = result;
+                        }
+                    }
+                    drop(slot);
+                    window.request_redraw();
                 }
-                drop(slot);
-                window.request_redraw();
-            }
-            // Exiting should never send a mode change to the mouse.
-            Ok(())
-        });
+                // Exiting should never send a mode change to the mouse.
+                Ok(())
+            })
+            .expect("device thread creation failed");
         let _ = tx.send(Task::Scan);
         Self {
             tx,
@@ -438,4 +505,31 @@ fn separate_recovery_for_both_panels() {
     let data = serde_json::to_vec(&backup).unwrap();
     let loaded: Recovery = serde_json::from_slice(&data).unwrap();
     assert_eq!(loaded.before, previous);
+}
+
+#[cfg(test)]
+impl Worker {
+    pub fn dummy() -> Self {
+        Self {
+            tx: mpsc::channel().0,
+            latest: Default::default(),
+            join: None,
+        }
+    }
+}
+#[test]
+fn legacy_config_cannot_overwrite_saved_settings() {
+    let root = std::env::temp_dir().join(format!("rhub-settings-{}", std::process::id()));
+    let dir = root.join("R HUB");
+    std::fs::create_dir_all(&dir).unwrap();
+    let name = "profiles.json";
+    assert_eq!(
+        existing(&root, name).unwrap(),
+        root.join("Orbit").join(name)
+    );
+    std::fs::write(dir.join(name), "[]").unwrap();
+    assert_eq!(existing(&root, name).unwrap(), dir.join(name));
+    std::fs::remove_file(dir.join(name)).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    std::fs::remove_dir(root).unwrap();
 }

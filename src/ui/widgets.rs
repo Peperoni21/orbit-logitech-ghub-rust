@@ -40,9 +40,9 @@ pub fn button(
     let p = ui.painter();
     p.rect_filled(
         r,
-        9.,
+        6.,
         if over {
-            fill.lerp_to_gamma(Color32::WHITE, 0.12)
+            fill.lerp_to_gamma(Color32::WHITE, 0.075)
         } else if enabled {
             fill
         } else {
@@ -50,7 +50,7 @@ pub fn button(
         },
     );
     if resp.has_focus() {
-        p.rect_stroke(r, 9., Stroke::new(1_f32, TEXT), StrokeKind::Inside);
+        p.rect_stroke(r, 6., Stroke::new(1_f32, TEXT), StrokeKind::Inside);
     }
     p.text(
         r.center(),
@@ -92,16 +92,16 @@ pub fn group(
     chosen: Option<usize>,
     col: Color32,
 ) -> Option<usize> {
-    let w = (r.width() + 5.) / labels.len() as f32;
+    let w = (r.width() + 6.) / labels.len() as f32;
     let mut out = None;
     for (i, &name) in labels.iter().enumerate() {
         let sel = chosen == Some(i);
         if button(
             ui,
-            box_at(r.min, i as f32 * w, 0., w - 5., r.height()),
+            box_at(r.min, i as f32 * w, 0., w - 6., r.height()),
             name,
             if sel {
-                col.lerp_to_gamma(CARD, 0.81)
+                col.lerp_to_gamma(BG, 0.84)
             } else {
                 FILL
             },
@@ -109,6 +109,14 @@ pub fn group(
             true,
         ) {
             out = Some(i)
+        }
+        if sel {
+            ui.painter().rect_stroke(
+                box_at(r.min, i as f32 * w, 0., w - 6., r.height()),
+                6.,
+                Stroke::new(1.25_f32, col),
+                StrokeKind::Inside,
+            );
         }
     }
     out
@@ -118,6 +126,7 @@ pub fn rail(ui: &mut Ui, r: Rect, value: i32, max: i32, col: Color32, vertical: 
         .interact(r, ui.next_auto_id(), Sense::click_and_drag())
         .on_hover_cursor(CursorIcon::PointingHand);
     ui.skip_ahead_auto_ids(1);
+    let max = max.max(0);
     let mut v = value.clamp(0, max);
     let at = |x: f32| {
         if vertical {
@@ -143,7 +152,7 @@ pub fn rail(ui: &mut Ui, r: Rect, value: i32, max: i32, col: Color32, vertical: 
     }
     let pos = at(v as f32 / max.max(1) as f32);
     let p = ui.painter();
-    let thickness: f32 = if vertical { 7. } else { 5. };
+    let thickness: f32 = if vertical { 4. } else { 3. };
     p.line_segment([at(0.), at(1.)], Stroke::new(thickness, RAIL));
     p.line_segment(
         [at(if vertical { 0.5 } else { 0. }), pos],
@@ -152,7 +161,73 @@ pub fn rail(ui: &mut Ui, r: Rect, value: i32, max: i32, col: Color32, vertical: 
     if resp.hovered() || resp.has_focus() {
         p.circle_filled(pos, 12., col.gamma_multiply(0.18));
     }
-    p.circle_filled(pos, 7., col);
+    p.circle_filled(pos, 7., TEXT);
     p.circle_stroke(pos, 7., Stroke::new(1_f32, BG));
     v
+}
+
+pub fn hit(ui: &mut Ui, r: Rect) -> Response {
+    let response = ui
+        .interact(r, ui.next_auto_id(), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    ui.skip_ahead_auto_ids(1);
+    response
+}
+pub fn heading(p: &Painter, o: Pos2, text: &str) {
+    label(p, o, text, 18., TEXT, true);
+}
+pub fn paragraph(p: &Painter, o: Pos2, w: f32, text: &str, color: Color32) {
+    let galley = p.layout(text.into(), font(14., false), color, w);
+    p.galley(o, galley, color);
+}
+pub fn nav_item(
+    ui: &mut Ui,
+    r: Rect,
+    icon: art::Glyph,
+    title: &str,
+    subtitle: Option<(&str, bool)>,
+    active: bool,
+) -> bool {
+    let resp = hit(ui, r);
+    let p = ui.painter();
+    let hover = resp.hovered() || resp.has_focus();
+    if active || hover {
+        p.rect_filled(r, 7., if active { FILL } else { CARD });
+    }
+    let c = r.left_center();
+    let ink = if active || hover { TEXT } else { SOFT };
+    if active {
+        p.rect_filled(box_at(c, 0., -13., 3., 26.), 2., ACCENT);
+    }
+    art::symbol(
+        p,
+        c + vec2(23., 0.),
+        icon,
+        if active { ACCENT } else { ink },
+    );
+    if let Some((subtitle, low)) = subtitle {
+        label(p, c + vec2(46., -10.), title, 15., ink, true);
+        label(
+            p,
+            c + vec2(46., 11.),
+            subtitle,
+            13.,
+            if low {
+                AMBER
+            } else if active {
+                SOFT
+            } else {
+                MUTED
+            },
+            false,
+        );
+    } else {
+        label(p, c + vec2(46., -1.), title, 15., ink, true);
+    }
+    resp.clicked()
+}
+pub fn bar_title(ui: &mut Ui, o: Pos2, w: f32, name: &str, sub: &str) {
+    label(ui.painter(), o + vec2(0., 54.), name, 31., TEXT, true);
+    paragraph(ui.painter(), o + vec2(0., 85.), w, sub, SOFT);
+    line(ui.painter(), o, w, 132.);
 }

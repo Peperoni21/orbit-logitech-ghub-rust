@@ -12,8 +12,8 @@ pub struct Preferences {
 }
 impl Preferences {
     pub fn load() -> Res<Self> {
-        let path = config()?.with_file_name("reconnect.json");
-        if !path.exists() {
+        let path = super::saved_path("reconnect.json")?;
+        if !path.try_exists().map_err(|e| e.to_string())? {
             return Ok(Self::default());
         }
         serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?).map_err(|_| {

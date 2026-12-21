@@ -7,21 +7,38 @@ use crate::{
 use egui::*;
 mod art;
 mod devices;
+mod hardware;
+mod library;
+#[cfg(test)]
+mod preview;
+mod settings;
+use crate::{diagnostics, options::Options, startup};
+use art::Glyph;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Mouse,
+    Headset,
+    Devices,
+    Profiles,
+    Settings,
+}
 mod panels;
 mod widgets;
 pub use art::icon;
 use widgets::*;
-const BG: Color32 = Color32::from_rgb(15, 17, 21);
-const CARD: Color32 = Color32::from_rgb(25, 28, 34);
-const FILL: Color32 = Color32::from_rgb(38, 42, 50);
-const RAIL: Color32 = Color32::from_rgb(61, 67, 79);
-const BORDER: Color32 = Color32::from_rgb(46, 51, 60);
-const TEXT: Color32 = Color32::from_rgb(240, 242, 245);
-const SOFT: Color32 = Color32::from_rgb(177, 185, 201);
-const MUTED: Color32 = Color32::from_rgb(141, 150, 166);
-const LIME: Color32 = Color32::from_rgb(190, 241, 129);
-const BLUE: Color32 = Color32::from_rgb(168, 185, 255);
-const AMBER: Color32 = Color32::from_rgb(255, 182, 117);
+const BG: Color32 = Color32::from_rgb(23, 23, 25);
+const SIDE: Color32 = Color32::from_rgb(16, 16, 18);
+const CARD: Color32 = Color32::from_rgb(32, 32, 35);
+const FILL: Color32 = Color32::from_rgb(42, 42, 46);
+const RAIL: Color32 = Color32::from_rgb(70, 70, 76);
+const BORDER: Color32 = Color32::from_rgb(54, 54, 59);
+const TEXT: Color32 = Color32::from_rgb(246, 246, 247);
+const SOFT: Color32 = Color32::from_rgb(190, 190, 197);
+const MUTED: Color32 = Color32::from_rgb(151, 151, 161);
+const ACCENT: Color32 = Color32::from_rgb(255, 107, 64);
+const OK: Color32 = Color32::from_rgb(113, 211, 162);
+const AMBER: Color32 = Color32::from_rgb(255, 190, 104);
 fn style(ctx: &Context) {
     let mut fonts = FontDefinitions::default();
     let dir = std::env::var_os("WINDIR")
@@ -68,19 +85,25 @@ fn style(ctx: &Context) {
         s.animation_time = 0.;
         s.visuals = Visuals::dark();
         s.visuals.window_fill = CARD;
+        s.visuals.widgets.inactive.bg_fill = FILL;
+        s.visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+        s.visuals.widgets.hovered.bg_stroke = Stroke::new(1_f32, SOFT);
+        s.visuals.widgets.active.bg_stroke = Stroke::new(1_f32, ACCENT);
+        s.visuals.widgets.inactive.fg_stroke = Stroke::new(1_f32, TEXT);
+        s.visuals.extreme_bg_color = SIDE;
         s.visuals.panel_fill = BG;
         s.visuals.override_text_color = Some(TEXT);
         s.visuals.widgets.inactive.weak_bg_fill = FILL;
         s.visuals.widgets.hovered.weak_bg_fill = RAIL;
         s.visuals.widgets.active.weak_bg_fill = RAIL;
-        s.visuals.selection.bg_fill = Color32::from_rgb(64, 78, 109);
+        s.visuals.selection.bg_fill = Color32::from_rgb(143, 61, 38);
         s.visuals.widgets.inactive.corner_radius = 8.into();
         s.text_styles.insert(TextStyle::Button, font(14., true));
         s.text_styles.insert(TextStyle::Body, font(14., false));
         s.text_styles.insert(TextStyle::Monospace, font(14., true));
     });
 }
-pub struct Orbit {
+pub struct Hub {
     worker: Worker,
     tray: Option<Tray>,
     live: Option<Live>,
@@ -92,8 +115,11 @@ pub struct Orbit {
     pending: Option<Task>,
     split: bool,
     eq: bool,
-    modal: bool,
-    inventory: bool,
+    page: Page,
+    options: Options,
+    options_error: Option<String>,
+    login: crate::Res<startup::State>,
+    images: [Option<TextureHandle>; 2],
     copied: bool,
     profiles: Vec<Profile>,
     name: String,
@@ -102,10 +128,12 @@ pub struct Orbit {
     warning: bool,
     confirm: Option<usize>,
 }
-impl Orbit {
+impl Hub {
     pub fn start(ctx: &Context, win: std::sync::Arc<winit::window::Window>) -> Self {
         style(ctx);
         let tray = Tray::create(&win);
+        let options = Options::load();
+        let options_error = options.as_ref().err().cloned();
         let worker = Worker::start(win, tray);
         let recovery = Recovery::load();
         let recovery_error = recovery.as_ref().err().cloned();
@@ -123,8 +151,11 @@ impl Orbit {
             pending: Some(Task::Scan),
             split: false,
             eq: false,
-            modal: false,
-            inventory: false,
+            page: Page::Mouse,
+            options: options.unwrap_or_default(),
+            options_error,
+            login: startup::state(),
+            images: [None, None],
             copied: false,
             profiles: data.unwrap_or_default(),
             name: String::new(),
@@ -184,6 +215,14 @@ impl Orbit {
         // Show the inventory on first launch even with neither PRO X model.
         // A subsequent background scan must never open a popup.
         if self.live.is_none()
+            && self.page == Page::Mouse
+            && original.mouse.is_none()
+            && (update.live.headset.is_ok() || original.audio.output.is_some())
+        {
+            self.page = Page::Headset;
+        }
+        if self.live.is_none()
+            && self.page == Page::Mouse
             && original == Draft::default()
             && update
                 .live
@@ -191,9 +230,13 @@ impl Orbit {
                 .as_ref()
                 .is_ok_and(|list| list.iter().any(|d| !d.is_virtual()))
         {
-            self.inventory = true;
+            self.page = Page::Devices;
         }
+        let scanning = matches!(update.task, Task::Scan);
         self.live = Some(update.live);
+        if scanning && self.pending.is_none() && update.result.is_ok() {
+            return;
+        }
         if self.pending.is_some_and(|t| !matches!(t, Task::Scan))
             && matches!(update.task, Task::Scan)
         {
@@ -224,552 +267,405 @@ impl Orbit {
         }
         self.pending = None;
     }
-    fn profiles(&mut self, ctx: &Context) {
-        let mut close = false;
-        let frame = Frame::window(&ctx.style())
-            .inner_margin(24)
-            .corner_radius(16);
-        let modal = Modal::new(Id::new("profiles")).frame(frame);
-        let result = modal.show(ctx, |ui| {
-            ui.set_width(410.);
-            ui.spacing_mut().item_spacing = vec2(9., 10.);
-            ui.heading(tr("Профили", "Profiles"));
-            let live = self.live.as_ref().map(Live::values).unwrap_or_default();
-            let radio = live.mouse.filter(|_| {
-                self.live
-                    .as_ref()
-                    .is_some_and(|l| l.mouse.as_ref().is_ok_and(|m| !m.usb))
-            });
-            let mut next = self.prefs;
-            let mut hz = next.radio_hz.is_some();
-            let mut eq = next.eq.is_some();
-            ui.label(
-                RichText::new(tr(
-                    "Восстановление при запуске и подключении",
-                    "Restore on startup and reconnect",
-                ))
-                .strong(),
-            );
-            ui.add_enabled_ui(self.pending.is_none(), |ui| {
-                let caption = next
-                    .radio_hz
-                    .map(|v| {
-                        tr_format!(
-                            "Частота LIGHTSPEED  ·  {v} Гц",
-                            "LIGHTSPEED rate  ·  {v} Hz"
-                        )
-                    })
-                    .unwrap_or(tr("Частота LIGHTSPEED", "LIGHTSPEED rate").into());
-                if ui
-                    .add_enabled(hz || radio.is_some(), Checkbox::new(&mut hz, caption))
-                    .changed()
-                {
-                    next.radio_hz = radio.filter(|_| hz).map(|s| s.hz);
-                }
-                if ui
-                    .add_enabled(
-                        eq || live.hardware.eq.is_some(),
-                        Checkbox::new(&mut eq, tr("Эквалайзер PRO X 2", "PRO X 2 equalizer")),
-                    )
-                    .changed()
-                {
-                    next.eq = live.hardware.eq.filter(|_| eq);
-                }
-            });
-            if next != self.prefs {
-                self.run(Task::Remember(next))
-            }
-            ui.label(
-                RichText::new(tr(
-                    "Запоминаются только подтверждённые значения.",
-                    "Only confirmed values are saved.",
-                ))
-                .color(SOFT),
-            );
-            ui.separator();
-            let note = tr(
-                "После загрузки примените параметры для каждого устройства.",
-                "Review the loaded settings and apply them to each device.",
-            );
-            ui.label(RichText::new(note).color(SOFT));
-            ui.add_space(4.);
-            let mut selected = None;
-            if self.recovery.before != Draft::default()
-                || self.recovery.requested != Draft::default()
-            {
-                ui.label(tr("Восстановление", "Recovery"));
-                ui.horizontal(|ui| {
-                    for (label, draft) in [
-                        (tr("До изменений", "Before changes"), self.recovery.before),
-                        (
-                            tr("Последняя отправка", "Last sent"),
-                            self.recovery.requested,
-                        ),
-                    ] {
-                        if ui
-                            .add_enabled(
-                                draft != Draft::default(),
-                                Button::new(label).min_size(vec2(197., 33.)),
-                            )
-                            .clicked()
-                        {
-                            selected = Some((label.to_owned(), draft));
-                        }
-                    }
-                });
-            }
-            if let Some(e) = &self.recovery_error {
-                ui.colored_label(
-                    AMBER,
-                    tr_format!("Резервная копия недоступна. {e}", "Backup unavailable. {e}"),
-                );
-            }
-            ui.label(tr("Мои профили", "My profiles"));
-            ScrollArea::vertical().max_height(150.).show(ui, |ui| {
-                let mut delete = None;
-                for (i, p) in self.profiles.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        if ui.add_sized([272., 35.], Button::new(&p.name)).clicked() {
-                            selected = Some((p.name.clone(), p.settings));
-                        }
-                        if ui
-                            .add_sized(
-                                [120., 35.],
-                                Button::new(if self.confirm == Some(i) {
-                                    tr("Подтвердить", "Confirm")
-                                } else {
-                                    tr("Удалить", "Delete")
-                                }),
-                            )
-                            .clicked()
-                        {
-                            if self.confirm == Some(i) {
-                                delete = Some(i)
-                            } else {
-                                self.confirm = Some(i)
-                            }
-                        }
-                    });
-                }
-                if let Some(i) = delete {
-                    let mut list = self.profiles.clone();
-                    list.remove(i);
-                    match save(&list) {
-                        Ok(()) => self.profiles = list,
-                        Err(e) => self.save_error = Some(e),
-                    }
-                    self.confirm = None;
-                }
-            });
-            if let Some((name, draft)) = selected {
-                self.draft = self.live.as_ref().map(Live::values).unwrap_or_default();
-                self.disconnected = Draft::default();
-                self.draft.overlay(draft);
-                self.split = self.draft.mouse.is_some_and(|s| s.x != s.y);
-                self.message = tr_format!(
-                    "«{name}» загружено для просмотра",
-                    "Loaded “{name}” for review"
-                );
-                self.warning = false;
-                self.name = if self.profiles.iter().any(|p| p.name == name) {
-                    name
-                } else {
-                    String::new()
-                };
-                close = true;
-            }
-            ui.separator();
-            ui.label(tr("Текущие параметры", "Current settings"));
-            ui.add_sized(
-                [410., 36.],
-                TextEdit::singleline(&mut self.name)
-                    .char_limit(26)
-                    .hint_text(tr("Название профиля", "Profile name")),
-            );
-            let name = self.name.trim();
-            let index = self.profiles.iter().position(|p| p.name == name);
-            let enabled =
-                !name.is_empty() && self.save_error.is_none() && self.draft != Draft::default();
-            if let Some(e) = &self.save_error {
-                ui.colored_label(AMBER, e);
-            }
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        enabled,
-                        Button::new(if index.is_some() {
-                            tr("Обновить профиль", "Update profile")
-                        } else {
-                            tr("Сохранить профиль", "Save profile")
-                        })
-                        .min_size(vec2(205., 36.)),
-                    )
-                    .clicked()
-                {
-                    let mut list = self.profiles.clone();
-                    let p = Profile {
-                        name: name.into(),
-                        settings: self.draft,
-                    };
-                    if let Some(i) = index {
-                        list[i].settings.merge_available(p.settings)
-                    } else {
-                        list.push(p)
-                    }
-                    match save(&list) {
-                        Ok(()) => {
-                            self.profiles = list;
-                            self.message =
-                                tr_format!("Профиль «{name}» сохранён", "Saved profile “{name}”");
-                            self.warning = false;
-                            close = true
-                        }
-                        Err(e) => self.save_error = Some(e),
-                    }
-                }
-                if ui
-                    .add_sized([120., 36.], Button::new(tr("Закрыть", "Close")))
-                    .clicked()
-                {
-                    close = true
-                }
-            });
-        });
-        if close || result.should_close() {
-            self.modal = false;
-            self.confirm = None;
-        }
-    }
-    fn render(&mut self, ui: &mut Ui, o: Pos2, w: f32) {
-        let p = ui.painter().clone();
-        art::logo(&p, o + vec2(20., 40.));
-        label(&p, o + vec2(51., 38.), "Orbit", 28., TEXT, true);
-        let list = self.live.as_ref().and_then(|l| l.devices.as_ref().ok());
-        let title = match list {
-            Some(devices) => format!("{}  ·  {}", tr("Устройства", "Devices"), devices.len()),
-            None => tr("Устройства", "Devices").to_owned(),
-        };
-        let accent = if list.is_some_and(|l| l.iter().any(|d| !d.managed && !d.is_virtual())) {
-            LIME
-        } else {
-            BLUE
-        };
-        if button(
-            ui,
-            box_at(o, 141., 22., 148., 36.),
-            &title,
-            FILL,
-            accent,
-            true,
-        ) {
-            self.inventory = true;
+
+    fn go(&mut self, page: Page) {
+        self.confirm = None;
+        self.page = page;
+        if page == Page::Devices {
             self.copied = false;
             self.run(Task::Read);
+        } else if page == Page::Settings {
+            self.login = startup::state();
         }
-        if button(
-            ui,
-            box_at(o, w - 406., 22., 60., 36.),
-            tr("EN", "RU"),
-            FILL,
-            SOFT,
-            self.pending.is_none(),
-        ) {
-            match crate::lang::switch() {
-                Ok(()) => {
-                    if let Some(tray) = self.tray {
-                        tray.refresh_language();
-                    }
-                    self.run(Task::Read);
+    }
+    fn sidebar(&mut self, ui: &mut Ui, o: Pos2, w: f32, h: f32) {
+        let p = ui.painter().clone();
+        p.rect_filled(box_at(o, 0., 0., w, h), 0., SIDE);
+        p.vline(o.x + w, o.y..=o.y + h, Stroke::new(1_f32, BORDER));
+        art::logo(&p, o + vec2(27., 29.));
+        label(
+            &p,
+            o + vec2(28., 111.),
+            tr("УСТРОЙСТВА", "DEVICES"),
+            12.,
+            MUTED,
+            true,
+        );
+        let live = self.live.as_ref();
+        let mouse = live.and_then(|l| l.mouse.as_ref().ok());
+        let headset = live.and_then(|l| l.headset.as_ref().ok());
+        let charge = |b: Option<Battery>, connected: bool| {
+            if let Some(b) = b {
+                if b.charging {
+                    tr_format!("{}%   Зарядка", "{}%   Charging", b.pct)
+                } else {
+                    format!("{}%", b.pct)
                 }
-                Err(e) => {
-                    self.warning = true;
-                    self.message = tr_format!(
-                        "Не удалось сохранить язык. {e}",
-                        "Could not save language. {e}"
-                    );
-                }
+            } else if connected {
+                tr("Подключено", "Connected").to_string()
+            } else if live.is_some() {
+                tr("Нет связи", "Offline").to_string()
+            } else {
+                tr("Поиск…", "Searching…").to_string()
+            }
+        };
+        let low = |b: Option<Battery>| b.is_some_and(|b| !b.charging && b.pct <= 20);
+        let row = |y| box_at(o, 12., y, w - 24., 62.);
+        let sub1 = charge(mouse.and_then(|m| m.battery), mouse.is_some());
+        let sub2 = charge(headset.map(|m| m.battery), headset.is_some());
+        let dirty = self
+            .draft
+            .sound_changes(live.map(Live::values).unwrap_or_default())
+            != Draft::default();
+        let edited = self.draft.mouse != live.and_then(|l| l.values().mouse);
+        let menu = [
+            (
+                Page::Mouse,
+                Glyph::Mouse,
+                "SUPERLIGHT 2",
+                Some((sub1.as_str(), low(mouse.and_then(|m| m.battery)))),
+                row(133.),
+                edited,
+            ),
+            (
+                Page::Headset,
+                Glyph::Headset,
+                "PRO X 2",
+                Some((sub2.as_str(), low(headset.map(|m| m.battery)))),
+                row(201.),
+                dirty,
+            ),
+            (
+                Page::Devices,
+                Glyph::Devices,
+                tr("Все устройства", "All devices"),
+                None,
+                box_at(o, 12., 276., w - 24., 44.),
+                false,
+            ),
+            (
+                Page::Profiles,
+                Glyph::Profiles,
+                tr("Профили", "Profiles"),
+                None,
+                box_at(o, 12., 350., w - 24., 44.),
+                false,
+            ),
+            (
+                Page::Settings,
+                Glyph::Settings,
+                tr("Настройки", "Settings"),
+                None,
+                box_at(o, 12., 397., w - 24., 44.),
+                false,
+            ),
+        ];
+        line(&p, o + vec2(24., 0.), w - 48., 335.);
+        for (page, icon, title, sub, rect, modified) in menu {
+            if nav_item(ui, rect, icon, title, sub, self.page == page) {
+                self.go(page)
+            }
+            if modified {
+                p.circle_filled(rect.right_center() - vec2(13., 0.), 3.5, ACCENT);
             }
         }
-        let mut x = w;
-        if let Some(t) = self.tray {
-            x -= 90.;
-            if button(
-                ui,
-                box_at(o, x, 22., 90., 36.),
-                tr("В трей", "To tray"),
-                FILL,
-                SOFT,
-                true,
-            ) {
-                t.hide()
-            }
-            x -= 10.;
-        }
-        if button(
+        let refresh = box_at(o, 12., h - 150., w - 24., 42.);
+        if nav_item(
             ui,
-            box_at(o, x - 109., 22., 109., 36.),
+            refresh,
+            Glyph::Refresh,
             tr("Обновить", "Refresh"),
-            FILL,
-            SOFT,
-            self.pending.is_none(),
+            None,
+            false,
         ) {
-            self.run(Task::Scan)
+            self.refresh()
         }
-        if button(
-            ui,
-            box_at(o, x - 236., 22., 117., 36.),
-            tr("Профили", "Profiles"),
-            FILL,
-            TEXT,
-            self.pending.is_none(),
-        ) {
-            self.modal = true
+        right(&p, refresh.right_center() - vec2(13., 0.), "F5", 12., MUTED);
+        if self.has_tray()
+            && nav_item(
+                ui,
+                box_at(o, 12., h - 105., w - 24., 42.),
+                Glyph::Tray,
+                tr("В трей", "Hide to tray"),
+                None,
+                false,
+            )
+            && !self.hide()
+        {
+            self.feedback(Err(tr("Трей недоступен", "Tray unavailable").into()), "");
         }
-        let col = (w - 20.) * 0.5;
-        let left = box_at(o, 0., 82., col, 565.);
-        let right_card = left.translate(vec2(col + 20., 0.));
-        let a = left.min + vec2(24., 154.);
-        let b = right_card.min + vec2(24., 154.);
-        let width = col - 48.;
+        line(&p, o + vec2(24., 0.), w - 48., h - 51.);
+        label(
+            &p,
+            o + vec2(29., h - 26.),
+            concat!("R HUB    /    ", env!("CARGO_PKG_VERSION")),
+            12.,
+            MUTED,
+            true,
+        );
+    }
+    fn hide(&self) -> bool {
+        self.tray.is_some_and(Tray::try_hide)
+    }
+    pub fn close_to_tray(&self) -> bool {
+        self.options.close_to_tray && self.hide()
+    }
+    fn refresh(&mut self) {
+        self.run(if self.page == Page::Devices {
+            Task::Read
+        } else {
+            Task::Scan
+        });
+    }
+    fn device(&mut self, ui: &mut Ui, o: Pos2, w: f32, h: f32) {
+        let is_mouse = self.page == Page::Mouse;
         let old = self.live.as_ref().map(Live::values).unwrap_or_default();
         let mouse = self.live.as_ref().and_then(|l| l.mouse.as_ref().ok());
-        let pending = self.live.is_none();
-        let note = if pending {
-            tr("Поиск устройства…", "Searching…")
-        } else {
-            tr("Нет связи", "Offline")
-        };
-        panels::header(
-            ui,
-            left,
-            true,
-            mouse.and_then(|m| m.battery),
-            mouse
-                .map(|m| match (m.usb, m.onboard) {
-                    (true, true) => tr("USB   /   Встроенный профиль", "USB   /   Onboard profile"),
-                    (true, false) => tr("USB   /   Программный режим", "USB   /   Software mode"),
-                    (false, true) => tr(
-                        "LIGHTSPEED   /   Встроенный профиль",
-                        "LIGHTSPEED   /   Onboard profile",
-                    ),
-                    (false, false) => tr(
-                        "LIGHTSPEED   /   Программный режим",
-                        "LIGHTSPEED   /   Software mode",
-                    ),
-                })
-                .unwrap_or(note),
-            mouse.is_some(),
-        );
         let hs = self.live.as_ref().and_then(|l| l.headset.as_ref().ok());
-        panels::header(
-            ui,
-            right_card,
-            false,
-            hs.map(|h| h.battery),
-            if hs.is_some() {
-                "LIGHTSPEED"
-            } else if old.audio.output.is_some() {
+        let battery = if is_mouse {
+            mouse.and_then(|m| m.battery)
+        } else {
+            hs.map(|d| d.battery)
+        };
+        let online = if is_mouse {
+            mouse.is_some()
+        } else {
+            hs.is_some()
+        };
+        let title = if is_mouse {
+            "PRO X SUPERLIGHT 2"
+        } else {
+            "PRO X 2 LIGHTSPEED"
+        };
+        let label_type = if is_mouse {
+            tr("МЫШЬ", "MOUSE")
+        } else {
+            tr("ГАРНИТУРА", "HEADSET")
+        };
+        let transport = if !online {
+            if self.live.is_none() {
+                tr("Поиск устройств…", "Searching…")
+            } else if !is_mouse && old.audio.output.is_some() {
                 tr("Только звук Windows", "Windows audio only")
             } else {
-                note
-            },
-            hs.is_some(),
-        );
-        let mut cmd = None;
-        ui.scope_builder(UiBuilder::new().max_rect(left), |ui| {
-            if self.pending.is_some() {
-                ui.disable()
+                tr("Нет связи", "Offline")
             }
-            if let (Some(m), Some(s)) = (mouse, self.draft.mouse.as_mut()) {
-                panels::mouse_body(ui, a, width, m, s, &mut self.split);
-                if !m.onboard
-                    && button(
+        } else if is_mouse && mouse.is_some_and(|m| m.usb) {
+            "USB"
+        } else {
+            "LIGHTSPEED"
+        };
+        let p = ui.painter().clone();
+        let view = &mut self.images[usize::from(!is_mouse)];
+        let image = view.get_or_insert_with(|| hardware::texture(ui.ctx(), is_mouse));
+        hardware::draw(&p, o + vec2(w - 127., 94.), image, online);
+        label(&p, o + vec2(0., 39.), label_type, 12., MUTED, true);
+        label(
+            &p,
+            o + vec2(-1., 80.),
+            title,
+            if w < 640. { 29. } else { 33. },
+            TEXT,
+            true,
+        );
+        art::symbol(
+            &p,
+            o + vec2(8., 128.),
+            Glyph::Signal,
+            if online { OK } else { MUTED },
+        );
+        label(&p, o + vec2(27., 127.), transport, 14., SOFT, true);
+        if let Some(b) = battery {
+            p.vline(
+                o.x + 151.,
+                o.y + 119. ..=o.y + 137.,
+                Stroke::new(1_f32, RAIL),
+            );
+            art::battery(&p, o + vec2(173., 128.), b);
+        }
+        line(&p, o, w, 187.);
+        let a = o + vec2(0., 211.);
+        let before_edit = self.draft;
+        let mut onboard = false;
+        ui.scope_builder(
+            UiBuilder::new().max_rect(box_at(a, 0., 0., w, 416.)),
+            |ui| {
+                if self.pending.is_some() {
+                    ui.disable()
+                }
+                if is_mouse {
+                    if let (Some(m), Some(d)) = (mouse, self.draft.mouse.as_mut()) {
+                        onboard = panels::mouse_body(ui, a, w, m, d, &mut self.split)
+                    } else {
+                        panels::empty(
+                            ui,
+                            a,
+                            w,
+                            self.live.as_ref().and_then(|l| l.mouse.as_ref().err()),
+                            true,
+                        )
+                    }
+                } else if old.hardware != Default::default() || old.audio != Default::default() {
+                    panels::sound(
                         ui,
-                        box_at(a, 0., 346., width * 0.45, 42.),
-                        tr("К памяти мыши", "Onboard mode"),
-                        FILL,
-                        SOFT,
-                        self.pending.is_none(),
+                        a,
+                        w,
+                        &mut self.draft.audio,
+                        &mut self.draft.hardware,
+                        &mut self.eq,
+                    );
+                } else {
+                    panels::empty(
+                        ui,
+                        a,
+                        w,
+                        self.live.as_ref().and_then(|l| l.headset.as_ref().err()),
+                        false,
                     )
-                {
-                    cmd = Some(Task::Onboard)
+                }
+            },
+        );
+        if before_edit != self.draft {
+            self.warning = false;
+            self.message.clear();
+        }
+        if onboard {
+            self.run(Task::Onboard)
+        }
+        let dirty = if is_mouse {
+            old.mouse != self.draft.mouse
+        } else {
+            self.draft.sound_changes(old) != Draft::default()
+        };
+        let ready = self.pending.is_none() && dirty;
+        let bottom = o + vec2(0., h - 57.);
+        if dirty
+            && button(
+                ui,
+                box_at(bottom, w - 299., 0., 135., 37.),
+                tr("Сбросить", "Discard"),
+                FILL,
+                TEXT,
+                ready,
+            )
+        {
+            if is_mouse {
+                self.draft.mouse = old.mouse;
+                self.split = old.mouse.is_some_and(|m| m.x != m.y);
+                self.disconnected.mouse = None;
+            } else {
+                self.draft.hardware = old.hardware;
+                self.draft.audio = old.audio;
+                self.disconnected = Draft {
+                    mouse: self.disconnected.mouse,
+                    ..Default::default()
+                };
+            }
+            self.feedback(Ok(()), tr("Правки отменены", "Edits discarded"));
+        }
+        if button(
+            ui,
+            box_at(bottom, w - 154., 0., 154., 37.),
+            tr("Применить", "Apply"),
+            ACCENT,
+            SIDE,
+            ready,
+        ) {
+            if is_mouse {
+                if let Some(d) = self.draft.mouse {
+                    self.run(Task::Mouse(d))
                 }
             } else {
-                let why = self
-                    .live
-                    .as_ref()
-                    .and_then(|l| l.mouse.as_ref().err())
-                    .map(String::as_str)
-                    .unwrap_or(tr("Читаю параметры сенсора…", "Reading sensor settings…"));
-                panels::empty(
-                    ui,
-                    a,
-                    if pending {
-                        tr("Подключение", "Connecting")
-                    } else {
-                        tr("Мышь недоступна", "Mouse unavailable")
-                    },
-                    why,
-                )
-            }
-            let edited = old.mouse != self.draft.mouse;
-            let width_btn = if mouse.is_some_and(|m| !m.onboard) {
-                width * 0.52
-            } else {
-                width
-            };
-            if button(
-                ui,
-                box_at(a, width - width_btn, 346., width_btn, 42.),
-                if edited {
-                    tr("Применить к мыши", "Apply to mouse")
-                } else {
-                    tr("Нет изменений", "No changes")
-                },
-                LIME,
-                BG,
-                edited && self.pending.is_none(),
-            ) {
-                cmd = self.draft.mouse.map(Task::Mouse)
-            }
-        });
-        ui.scope_builder(UiBuilder::new().max_rect(right_card), |ui| {
-            if self.pending.is_some() {
-                ui.disable()
-            }
-            if !pending && (old.hardware != Default::default() || old.audio != Default::default()) {
-                panels::sound(
-                    ui,
-                    b,
-                    width,
-                    &mut self.draft.audio,
-                    &mut self.draft.hardware,
-                    &mut self.eq,
-                );
-            } else {
-                let why = self
-                    .live
-                    .as_ref()
-                    .and_then(|l| l.headset.as_ref().err())
-                    .map(String::as_str)
-                    .unwrap_or(tr("Читаю параметры звука…", "Reading audio settings…"));
-                panels::empty(
-                    ui,
-                    b,
-                    if pending {
-                        tr("Подключение", "Connecting")
-                    } else {
-                        tr("Гарнитура недоступна", "Headset unavailable")
-                    },
-                    why,
-                );
-            }
-            let edited = self.draft.sound_changes(old) != Draft::default();
-            if button(
-                ui,
-                box_at(b, 0., 346., width, 42.),
-                if edited {
-                    tr("Применить к гарнитуре", "Apply to headset")
-                } else {
-                    tr("Нет изменений", "No changes")
-                },
-                BLUE,
-                BG,
-                edited && self.pending.is_none(),
-            ) {
-                cmd = Some(Task::Sound {
+                self.run(Task::Sound {
                     draft: self.draft,
                     old,
                 })
             }
-        });
-        if let Some(cmd) = cmd {
-            self.run(cmd)
-        }
-        let dirty = self.draft != old;
-        let message = if let Some(task) = self.pending {
-            if !matches!(task, Task::Scan | Task::Read) {
-                tr("Применяю и проверяю…", "Applying and verifying…")
-            } else {
-                tr("Читаю данные устройств…", "Reading devices…")
-            }
-        } else {
-            self.message.as_str()
-        };
-        let ink = if self.pending.is_none() && self.warning {
-            AMBER
-        } else if self.pending.is_some() {
-            BLUE
-        } else {
-            LIME
-        };
-        p.circle_filled(o + vec2(6., 678.), 3.8, ink);
-        let clipped =
-            p.with_clip_rect(box_at(o, 0., 652., w - 213., 50.).intersect(ui.clip_rect()));
-        label(
-            &clipped,
-            o + vec2(18., 677.),
-            message,
-            13.,
-            if ink == AMBER { ink } else { SOFT },
-            false,
-        );
-        if dirty && self.pending.is_none() {
-            if button(
-                ui,
-                box_at(o, w - 197., 661., 197., 32.),
-                tr("Отменить правки", "Discard edits"),
-                FILL,
-                SOFT,
-                true,
-            ) {
-                self.draft = old;
-                self.disconnected = Draft::default();
-                self.split = old.mouse.is_some_and(|s| s.x != s.y);
-                self.message = tr("Правки отменены", "Edits discarded").into();
-                self.warning = false;
-            }
-        } else {
-            right(
-                &p,
-                o + vec2(w, 677.),
-                tr("Автообновление  ·  60 с", "Auto-refresh  ·  60 s"),
-                13.,
-                MUTED,
-            )
         }
     }
-}
-impl Orbit {
+    fn feedback(&mut self, result: crate::Res<()>, ok: &str) {
+        self.warning = result.is_err();
+        self.message = result.err().unwrap_or_else(|| ok.to_owned())
+    }
+    fn status(&self, ui: &mut Ui, o: Pos2, w: f32, h: f32) {
+        let pending = self.pending.is_some();
+        let dirty = self.draft != self.live.as_ref().map(Live::values).unwrap_or_default();
+        let (msg, color) = match self.pending {
+            Some(Task::Scan | Task::Read) => {
+                (tr("Читаю данные устройств…", "Reading devices…"), SOFT)
+            }
+            Some(_) => (
+                tr("Применяю и проверяю…", "Applying and verifying…"),
+                ACCENT,
+            ),
+            None if self.warning => (self.message.as_str(), AMBER),
+            None if dirty && self.message.is_empty() => {
+                (tr("Есть изменения", "Unsaved edits"), ACCENT)
+            }
+            None if self.message.is_empty() => (tr("Настройки совпадают", "Settings match"), SOFT),
+            None => (self.message.as_str(), SOFT),
+        };
+        let p = ui.painter();
+        line(p, o, w, h - 76.);
+        let pos = o + vec2(7., h - 39.);
+        if self.warning || pending || dirty {
+            p.circle_filled(pos, 3.8, if self.warning { AMBER } else { ACCENT });
+        } else {
+            art::symbol(p, pos, Glyph::Check, OK);
+        }
+        let available = if matches!(self.page, Page::Headset | Page::Mouse) {
+            w - if dirty { 324. } else { 180. }
+        } else {
+            w
+        };
+        let area = box_at(pos, 16., -34., available - 25., 68.);
+        let galley = p.layout(msg.to_string(), font(13., false), color, area.width());
+        let at = pos2(
+            area.left(),
+            area.center().y - galley.size().y.min(area.height()) * 0.5,
+        );
+        p.with_clip_rect(area.intersect(ui.clip_rect()))
+            .galley(at, galley, color);
+        ui.interact(area, ui.id().with("full-message"), Sense::hover())
+            .on_hover_text(msg);
+    }
     pub fn update(&mut self, ctx: &Context) {
-        let update = self.worker.latest.lock().unwrap().take();
+        let update = self
+            .worker
+            .latest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         if let Some(update) = update {
             self.accept(update)
         }
-        if !self.modal && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::F5)) {
-            self.run(if self.inventory {
-                Task::Read
-            } else {
-                Task::Scan
-            });
+        if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::F5)) {
+            self.refresh()
         }
         CentralPanel::default()
             .frame(Frame::NONE.fill(BG))
             .show(ctx, |ui| {
-                ScrollArea::vertical()
+                let height = ui.available_height().max(708.);
+                ScrollArea::both()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let w = ui.available_width();
-                        let content = (w - 48.).min(1140.);
-                        let (r, _) = ui.allocate_exact_size(vec2(w, 707.), Sense::hover());
-                        self.render(ui, r.min + vec2((w - content) / 2., 0.), content);
+                        let width = ui.available_width().max(852.);
+                        let (area, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+                        let sidebar = if width < 940. { 204. } else { 224. };
+                        self.sidebar(ui, area.min, sidebar, height);
+                        let free = width - sidebar;
+                        let w = (free - if width < 940. { 52. } else { 80. }).min(900.);
+                        let o = area.min + vec2(sidebar + (free - w) / 2., 0.);
+                        let h = height.min(820.);
+                        match self.page {
+                            Page::Mouse | Page::Headset => self.device(ui, o, w, h),
+                            Page::Devices => self.devices(ui, o, w, h),
+                            Page::Profiles => self.profiles(ui, o, w, h),
+                            Page::Settings => self.settings(ui, o, w, h),
+                        }
+                        self.status(ui, o, w, h);
                     });
             });
-        if self.modal {
-            self.profiles(ctx)
-        } else if self.inventory {
-            self.devices(ctx)
-        }
     }
     pub fn connection_changed(&self) {
         let _ = self.worker.tx.send(Task::Scan);

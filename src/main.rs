@@ -2,12 +2,16 @@
 #[macro_use]
 mod lang;
 mod audio;
+mod brand;
 mod control;
 mod desktop;
+mod diagnostics;
 mod discovery;
 mod headset;
 mod hidpp;
 mod mouse;
+mod options;
+mod startup;
 mod tray;
 mod ui;
 type Res<T> = Result<T, String>;
@@ -67,7 +71,10 @@ fn main() {
     let Some(_instance) = tray::single() else {
         return;
     };
+    diagnostics::begin();
     if let Err(e) = desktop::run() {
+        diagnostics::event("event-loop: failed");
         tray::notice(&e.to_string())
     }
+    diagnostics::finish();
 }

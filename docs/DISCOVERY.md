@@ -1,25 +1,28 @@
 # Logitech device identification on Windows
 
-These are identification references for USB vendor `046D`. They do not establish Orbit support for controls. The ID catalog below comes from public driver code and device reports. Orbit 0.3.0 was checked on Windows with a C54D receiver and a 0AF7 adapter. The machine also exposed [C232, a virtual keyboard](https://devicehunt.com/view/type/usb/vendor/046D/device/C232), reported by Windows as a G HUB virtual device. Other models in the table have not been tested with Orbit on physical hardware.
+These are identification references for USB vendor `046D`. They do not establish R HUB support for controls. The ID catalog below comes from public driver code and device reports. Orbit 0.3.0 and R HUB 1.0.0 were checked on Windows with a C54D receiver and a 0AF7 adapter. The machine also exposed [C232, a virtual keyboard](https://devicehunt.com/view/type/usb/vendor/046D/device/C232), reported by Windows as a G HUB virtual device. Other models in the table have not been tested with R HUB on physical hardware.
 
 ## Design references
 
-| Project | Approach relevant to Orbit |
+| Project | Approach relevant to R HUB |
 | --- | --- |
-| [G-Lite](https://github.com/csmarvz/g-lite) | List hardware that only has diagnostic support. Orbit provides a local, opt-in clipboard report. |
-| [OpenGHub](https://github.com/Slyvan25/OpenGHub) and [GFlick](https://github.com/R4ULtv/gflick) | Check device features before exposing controls. Orbit keeps a separate, stricter model check for writes. |
-| [gHub-GUI](https://github.com/ysph/gHub-GUI) | Shared receiver IDs can be ambiguous. Orbit shows the receiver and its responding slots separately. |
-| [G502 Hub](https://github.com/Ahmedxsaad/g502-hub) | Distinguish wired models and wireless transports and verify writes. Orbit records local settings for recovery and leaves flash profiles alone. |
-| [gpx-battery](https://github.com/AngeloCore/gpx-battery) | Try several battery features across mouse generations. Orbit checks percentage capability before displaying a generic reading. |
-| [windows-taskbar-battery](https://github.com/renanleonel/windows-taskbar-battery) and [TaskbarLogiBattery](https://github.com/batuhanbecel/TaskbarLogiBattery) | Present connected devices and charge together. Orbit does not depend on installed G HUB voltage curves. |
+| [G-Lite](https://github.com/csmarvz/g-lite) | List hardware that only has diagnostic support. R HUB provides a local, opt-in clipboard report. |
+| [OpenGHub](https://github.com/Slyvan25/OpenGHub) and [GFlick](https://github.com/R4ULtv/gflick) | Check device features before exposing controls. R HUB keeps a separate, stricter model check for writes. |
+| [gHub-GUI](https://github.com/ysph/gHub-GUI) | Shared receiver IDs can be ambiguous. R HUB shows the receiver and its responding slots separately. |
+| [G502 Hub](https://github.com/Ahmedxsaad/g502-hub) | Distinguish wired models and wireless transports and verify writes. R HUB records local settings for recovery and leaves flash profiles alone. |
+| [gpx-battery](https://github.com/AngeloCore/gpx-battery) | Try several battery features across mouse generations. R HUB checks percentage capability before displaying a generic reading. |
+| [windows-taskbar-battery](https://github.com/renanleonel/windows-taskbar-battery) and [TaskbarLogiBattery](https://github.com/batuhanbecel/TaskbarLogiBattery) | Present connected devices and charge together. R HUB does not depend on installed G HUB voltage curves. |
+| [Open GHub](https://github.com/abidr/open-ghub) | Close to the tray and offer startup and quit controls. R HUB lets users disable close-to-tray independently. |
+| [LogiBattery](https://github.com/Bin-2/LogiBattery) | Per-device battery alerts. R HUB has a configurable threshold and suppresses repeated alerts between charges. |
+| [Solaar-Windows](https://github.com/jazzvier1/Solaar-Windows) | Start hidden, keep CLI diagnostics and restore the window on a second launch. |
 
-These projects informed the design. Orbit uses its own Rust implementation and does not bundle these projects or their assets.
+These projects informed the design. R HUB uses its own Rust implementation and does not bundle these projects or their assets.
 
 ## What the scanner does
 
 The [scanner](../src/discovery.rs) groups Logitech HID entries by Windows container, bus and product ID. When Windows provides no container ID, identical products can be grouped together. Bluetooth descriptors can appear if Windows exposes the Logitech vendor ID. The USB model table is not applied to Bluetooth.
 
-[Optional reads](../src/discovery/probe.rs) use a long HID++ collection on recognized direct USB mice and keyboards or LIGHTSPEED, Unifying and Bolt receivers. The main view reuses readings from the two control drivers. Opening Devices, refreshing that panel or using `--devices` also checks other receiver slots, skipping the confirmed mouse address. The scan limits waiting time and can miss slow or sleeping devices. Other headsets, unknown products and virtual keyboards are listed without sending generic commands. Reported counts refer to groups of interfaces. The copyable report omits all user and device names.
+[Optional reads](../src/discovery/probe.rs) use a long HID++ collection on recognized direct USB mice and keyboards or LIGHTSPEED, Unifying and Bolt receivers. The main view reuses readings from the two control drivers. Opening All devices, refreshing that panel or using `--devices` also checks other receiver slots, skipping the confirmed mouse address. The scan limits waiting time and can miss slow or sleeping devices. Other headsets, unknown products and virtual keyboards are listed without sending generic commands. Reported counts refer to groups of interfaces. The copyable report omits all user and device names.
 
 ## Passive identification
 
@@ -58,7 +61,7 @@ Mouse and keyboard rows refer to direct USB. A headset PID may identify its dedi
 
 These queries send HID output reports to read state. Passive enumeration sends none. Limit queries to compatible vendor collections, use bounded timeouts and leave pairing, profiles and notification settings untouched.
 
-1. For [Orbit's HID++ transport](../src/hidpp.rs), select `FF00:0002`. Send a 20-byte report with header `11 address index command`, then up to 16 payload bytes and zero padding. Use address `FF` for direct USB or the child's receiver slot, commonly `01`. The command's high nibble is the function and its low nibble a nonzero software ID. Match report length, address, index and complete command. Discard unrelated events and handle matching errors separately. [Windows transport](https://github.com/batuhanbecel/TaskbarLogiBattery/blob/main/src/Hidpp.cs)
+1. For [R HUB's HID++ transport](../src/hidpp.rs), select `FF00:0002`. Send a 20-byte report with header `11 address index command`, then up to 16 payload bytes and zero padding. Use address `FF` for direct USB or the child's receiver slot, commonly `01`. The command's high nibble is the function and its low nibble a nonzero software ID. Match report length, address, index and complete command. Discard unrelated events and handle matching errors separately. [Windows transport](https://github.com/batuhanbecel/TaskbarLogiBattery/blob/main/src/Hidpp.cs)
 2. Resolve each feature through root index 0, function 0, passing its two-byte big-endian ID. Reject a missing index. Treat a timeout as unknown. Resolve indices per device. [Solaar feature lookup](https://github.com/pwr-Solaar/Solaar/blob/master/lib/logitech_receiver/hidpp20.py#L340-L372)
 3. For `0005`, function 0 gives the byte count in payload byte 0. Call function 1 with the current byte offset, append at most 16 bytes per reply starting at payload byte 0 and stop at the advertised length. Decode the complete UTF-8 string and drop control characters. Function 2 returns the kind in byte 0, including `00` keyboard, `03` mouse, `05` trackball or `07` receiver. [Solaar name reader](https://github.com/pwr-Solaar/Solaar/blob/master/lib/logitech_receiver/hidpp20.py#L1703-L1734) · [kind values](https://github.com/pwr-Solaar/Solaar/blob/master/lib/logitech_receiver/hidpp20_constants.py#L246-L255)
 4. For `1004`, function 0 payload byte 1 bit 1 indicates percentage support. Function 1 returns charge in byte 0, level flags in byte 1 and status in byte 2. Accept percentages within 0–100 when supported. Otherwise show a level if available, with flags 1 critical, 2 low, 4 good or 8 full. Status 0 means discharging, 1 or 2 charging, 3 complete and 4 error. [Linux HID++ driver](https://github.com/torvalds/linux/blob/master/drivers/hid/hid-logitech-hidpp.c#L1451-L1575)

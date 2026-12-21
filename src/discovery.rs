@@ -158,7 +158,7 @@ pub fn scan(
 // unique to the PC, battery levels and all user settings.
 pub fn report(devices: &[Device]) -> String {
     let mut s = format!(
-        "Orbit {} / Windows / Logitech HID: {}\n",
+        "R HUB {} / Windows / Logitech HID: {}\n",
         env!("CARGO_PKG_VERSION"),
         devices.len()
     );
@@ -189,6 +189,36 @@ pub fn charge(b: Battery) -> String {
             ""
         }
     )
+}
+
+#[cfg(test)]
+pub fn sample(pid: u16) -> Device {
+    let (kind, name) = label(true, pid, "");
+    let mut peers = vec![];
+    if pid != 0xc232 {
+        let mouse = pid == 0xc54d;
+        peers.push(probe::Peer {
+            slot: if mouse { 1 } else { 255 },
+            name: if mouse {
+                "PRO X SUPERLIGHT 2".into()
+            } else {
+                name.clone()
+            },
+            battery: Some(Battery {
+                pct: if mouse { 87 } else { 68 },
+                charging: false,
+            }),
+        });
+    }
+    Device {
+        pid,
+        bus: "USB",
+        name,
+        kind,
+        usages: vec![],
+        managed: !peers.is_empty(),
+        peers,
+    }
 }
 
 #[cfg(test)]

@@ -16,7 +16,7 @@ use winit::{
 
 struct Desktop {
     window: Arc<Window>,
-    gui: ui::Orbit,
+    gui: ui::Hub,
     ctx: egui::Context,
     input: egui_winit::State,
     surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
@@ -31,9 +31,9 @@ impl Desktop {
         let start_hidden = std::env::args_os().nth(1).is_some_and(|s| s == "--tray");
         let attributes = Window::default_attributes()
             .with_visible(!start_hidden)
-            .with_title("Orbit   /   PRO X")
-            .with_inner_size(LogicalSize::new(1010., 710.))
-            .with_min_inner_size(LogicalSize::new(932., 525.))
+            .with_title("R HUB")
+            .with_inner_size(LogicalSize::new(1040., 720.))
+            .with_min_inner_size(LogicalSize::new(880., 520.))
             .with_theme(Some(Theme::Dark))
             .with_window_icon(Some(Icon::from_rgba(data.rgba, data.width, data.height)?));
         let window = Arc::new(events.create_window(attributes)?);
@@ -48,7 +48,12 @@ impl Desktop {
             window.theme(),
             None,
         );
-        let gui = ui::Orbit::start(&ctx, window.clone());
+        let gui = ui::Hub::start(&ctx, window.clone());
+        crate::diagnostics::event(if start_hidden && gui.has_tray() {
+            "window: tray start"
+        } else {
+            "window: open"
+        });
         if start_hidden && !gui.has_tray() {
             window.set_visible(true);
         }
@@ -109,6 +114,7 @@ impl ApplicationHandler for App {
             match Desktop::open(events) {
                 Ok(d) => self.0 = Some(d),
                 Err(e) => {
+                    crate::diagnostics::event("window: creation failed");
                     tray::notice(&e.to_string());
                     events.exit()
                 }
@@ -119,9 +125,16 @@ impl ApplicationHandler for App {
         let Some(d) = self.0.as_mut() else { return };
         let response = d.input.on_window_event(&d.window, &event);
         match event {
-            WindowEvent::CloseRequested | WindowEvent::Destroyed => events.exit(),
+            WindowEvent::CloseRequested => {
+                if tray::quitting() || !d.gui.close_to_tray() {
+                    crate::diagnostics::event("window: quit requested");
+                    events.exit()
+                }
+            }
+            WindowEvent::Destroyed => events.exit(),
             WindowEvent::RedrawRequested => {
                 if let Err(e) = d.draw() {
+                    crate::diagnostics::event("window: drawing failed");
                     tray::notice(&tr_format!(
                         "Не удалось отрисовать окно. {e}",
                         "Could not draw the window. {e}"

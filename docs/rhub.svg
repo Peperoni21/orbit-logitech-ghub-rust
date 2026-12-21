@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 135 51" role="img" aria-label="R HUB">
+  <rect fill="#101012" width="135" height="51" rx="8"/>
+  <g transform="translate(14 11)">
+    <path fill="#ff6b40" d="M5 0H26L32 6L29 16L22 19L29 29H18L10 15L20 12L21 8H3ZM3 12H10L6 29H-1Z"/>
+    <path fill="none" stroke="#f6f6f7" stroke-width="4.5" stroke-linejoin="round" transform="translate(40 3) skewX(-11)" d="M2 0V23M16 0V23M2 11H16M25 0V17L26 19L29 21H36L40 18V0M50 0V23M49 2H61L64 4V9L61 11H50M61 11L65 14V18L62 21H49"/>
+  </g>
+</svg>

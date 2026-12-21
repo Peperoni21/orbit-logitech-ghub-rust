@@ -6,6 +6,10 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Mutex,
 };
+static QUITTING: AtomicBool = AtomicBool::new(false);
+pub fn quitting() -> bool {
+    QUITTING.load(Ordering::Relaxed)
+}
 static CHANGED: AtomicBool = AtomicBool::new(false);
 pub fn take_device_change() -> bool {
     CHANGED.swap(false, Ordering::Relaxed)
@@ -38,12 +42,14 @@ pub fn single() -> Option<Instance> {
         let exists = GetLastError() == ERROR_ALREADY_EXISTS;
         let guard = Instance(h);
         if exists {
-            if let Ok(hwnd) = FindWindowW(None, w!("Orbit   /   PRO X")) {
+            if let Ok(hwnd) = FindWindowW(None, w!("R HUB"))
+                .or_else(|_| FindWindowW(None, w!("Orbit   /   PRO X")))
+            {
                 show(hwnd)
             } else {
                 notice(tr(
-                    "Orbit уже работает. Нажмите значок в трее.",
-                    "Orbit is already running. Click the tray icon.",
+                    "R HUB уже запущен. Нажмите значок в трее.",
+                    "R HUB is already running. Click the tray icon.",
                 ))
             }
             None
@@ -57,7 +63,7 @@ pub fn notice(text: &str) {
         MessageBoxW(
             None,
             &HSTRING::from(text),
-            w!("Orbit"),
+            w!("R HUB"),
             MB_OK | MB_ICONINFORMATION,
         );
     }
@@ -82,7 +88,7 @@ unsafe extern "system" fn proc(
     }
     if msg == EVENT {
         match lp.0 as u32 {
-            WM_LBUTTONUP => show(hwnd),
+            WM_LBUTTONUP | NIN_BALLOONUSERCLICK => show(hwnd),
             WM_RBUTTONUP => {
                 let mut pos = POINT::default();
                 if let Ok(menu) = CreatePopupMenu() {
@@ -90,8 +96,25 @@ unsafe extern "system" fn proc(
                         menu,
                         MF_STRING,
                         1,
-                        &HSTRING::from(tr("Открыть Orbit", "Open Orbit")),
+                        &HSTRING::from(tr("Открыть R HUB", "Open R HUB")),
                     );
+                    let levels = LEVELS.lock().map(|x| *x).unwrap_or_default();
+                    for (kind, b) in DEVICES.into_iter().zip(levels) {
+                        let line = kind.tip(b);
+                        let _ = AppendMenuW(
+                            menu,
+                            MF_STRING | MF_GRAYED,
+                            0,
+                            &HSTRING::from(line.lines().next().unwrap_or_default()),
+                        );
+                    }
+                    let _ = AppendMenuW(
+                        menu,
+                        MF_STRING,
+                        3,
+                        &HSTRING::from(tr("Обновить заряд", "Refresh batteries")),
+                    );
+                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
                     let _ = AppendMenuW(menu, MF_STRING, 2, &HSTRING::from(tr("Выйти", "Quit")));
                     let _ = GetCursorPos(&mut pos);
                     let _ = SetForegroundWindow(hwnd);
@@ -109,7 +132,10 @@ unsafe extern "system" fn proc(
                     if selection == 1 {
                         show(hwnd)
                     } else if selection == 2 {
+                        QUITTING.store(true, Ordering::Relaxed);
                         let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    } else if selection == 3 {
+                        CHANGED.store(true, Ordering::Relaxed);
                     }
                 }
             }
@@ -176,7 +202,22 @@ impl Tray {
         }
         ok.then_some(me)
     }
-    pub fn hide(self) {
+    // Never hide the window if Explorer lost both icons.
+    pub fn try_hide(self) -> bool {
+        let levels = LEVELS.lock().map(|x| *x).unwrap_or_default();
+        let mut available = false;
+        for (k, b) in DEVICES.into_iter().zip(levels) {
+            available |= self.send(NIM_MODIFY, k, b) || self.send(NIM_ADD, k, b);
+        }
+        if !available {
+            crate::diagnostics::event("tray: unavailable");
+            return false;
+        }
+        self.hide();
+        true
+    }
+    fn hide(self) {
+        crate::diagnostics::event("window: hidden in tray");
         unsafe {
             let _ = ShowWindow(self.hwnd(), SW_HIDE);
         }
@@ -195,6 +236,39 @@ impl Tray {
             if !self.send(NIM_MODIFY, k, b) {
                 self.send(NIM_ADD, k, b);
             }
+        }
+    }
+    pub fn notify_low(self, levels: [Option<Battery>; 2], warn: [bool; 2]) {
+        let mut lines = Vec::new();
+        let mut origin = None;
+        for ((k, level), flag) in DEVICES.into_iter().zip(levels).zip(warn) {
+            if flag {
+                origin = Some(k);
+                lines.push(k.tip(level).lines().next().unwrap_or_default().to_owned());
+            }
+        }
+        let Some(k) = origin else { return };
+        let mut data = self.data(k, "");
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = NIIF_WARNING;
+        for (unit, c) in data
+            .szInfoTitle
+            .iter_mut()
+            .take(63)
+            .zip(tr("R HUB · Низкий заряд", "R HUB · Low battery").encode_utf16())
+        {
+            *unit = c
+        }
+        for (unit, c) in data
+            .szInfo
+            .iter_mut()
+            .take(255)
+            .zip(lines.join("\n").encode_utf16())
+        {
+            *unit = c
+        }
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
         }
     }
     pub fn remove(self) {

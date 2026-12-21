@@ -24,9 +24,9 @@ fn preferred(saved: Option<&[u8]>, windows_language: u16) -> Language {
 }
 
 pub fn init() {
-    let saved = control::config()
+    let saved = control::saved_path("language.json")
         .ok()
-        .and_then(|path| std::fs::read(path.with_file_name("language.json")).ok());
+        .and_then(|path| std::fs::read(path).ok());
     let lang = preferred(saved.as_deref(), unsafe { GetUserDefaultUILanguage() });
     ENGLISH.store(lang == Language::En, Ordering::Relaxed);
 }
@@ -71,4 +71,9 @@ fn language_preference_overrides_windows_and_handles_corrupt_files() {
     assert_eq!(preferred(Some(b"bad"), 0x409), Language::En);
     assert_eq!(preferred(Some(br#""en""#), 0x419), Language::En);
     assert_eq!(preferred(Some(br#""ru""#), 0x409), Language::Ru);
+}
+
+#[cfg(test)]
+pub fn preview(en: bool) {
+    ENGLISH.store(en, Ordering::Relaxed)
 }
