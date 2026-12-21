@@ -1,6 +1,6 @@
 //! HID++ 2.0. Only use the vendor collection for long reports.
 //! Never change flash or switch profiles as part of detection.
-use crate::hidpp::Hidpp;
+use crate::hidpp::{Binding, Hidpp, Transport};
 use crate::lang::tr;
 use crate::{Battery, Res};
 use hidapi::HidApi;
@@ -21,6 +21,7 @@ pub struct Settings {
 
 #[derive(Clone, Debug)]
 pub struct Mouse {
+    pub target: Binding,
     pub battery: Option<Battery>,
     pub usb: bool,
     pub address: u8,
@@ -29,17 +30,26 @@ pub struct Mouse {
     pub steps: Vec<u16>,
     pub mask: u8,
 }
+impl Mouse {
+    pub fn validate(&self, want: Settings) -> Res<()> {
+        dpi_params(want, &self.steps)?;
+        if want.hz != self.settings.hz {
+            rate_index(self.mask, want.hz)?;
+        }
+        Ok(())
+    }
+}
 struct Device {
     link: Hidpp,
-    serial: [u8; 4],
+    target: Binding,
     dpi: u8,
     rate: u8,
     memory: u8,
 }
 #[derive(Default)]
-pub struct Session(Option<[u8; 4]>);
+pub struct Session(Option<Binding>);
 
-fn decode_ladder(bytes: &[u8]) -> Res<Option<Vec<u16>>> {
+pub(crate) fn decode_ladder(bytes: &[u8]) -> Res<Option<Vec<u16>>> {
     let mut list = Vec::<u16>::new();
     let mut step = None;
     let bad = tr("Повреждён список DPI", "Invalid DPI list");
@@ -98,7 +108,7 @@ fn dpi_params(s: Settings, steps: &[u16]) -> Res<[u8; 6]> {
     let [c, d] = s.y.to_be_bytes();
     Ok([0, a, b, c, d, s.lift])
 }
-fn matches_model(info: &[u8]) -> bool {
+pub(crate) fn matches_model(info: &[u8]) -> bool {
     info.get(7..13) == Some(MODEL.as_slice())
 }
 
@@ -126,12 +136,9 @@ impl Device {
             "Connect the receiver or USB cable",
         ));
         for pid in [WIRED, RADIO] {
-            let mut candidates = api.device_list().filter(|d| {
-                d.vendor_id() == 0x46d
-                    && d.product_id() == pid
-                    && d.usage_page() == 0xff00
-                    && d.usage() == 2
-            });
+            let mut candidates = api
+                .device_list()
+                .filter(|d| d.product_id() == pid && crate::hidpp::usb_long(d));
             if let Some(info) = candidates.next() {
                 if candidates.next().is_some() {
                     return Err(tr(
@@ -151,21 +158,27 @@ impl Device {
                         continue;
                     }
                 };
+                let container = crate::discovery::container::id(info);
                 let mut d = Self {
                     link: Hidpp::new(hid, None),
-                    serial: [0; 4],
+                    target: Binding::new(pid, 255, container, [0; 4]),
                     dpi: 0,
                     rate: 0,
                     memory: 0,
                 };
-                // A single paired mouse normally uses slot 1. Try the other slots only if another device answered.
-                for slot in 1..=6 {
+                // An empty slot does not imply the remaining slots are empty.
+                let end = if pid == WIRED { 1 } else { 6 };
+                for slot in 1..=end {
+                    if slot > 1 {
+                        d.link
+                            .limit(Some(std::time::Instant::now() + Duration::from_millis(115)));
+                    }
                     d.link.addr = if pid == WIRED { 255 } else { slot };
                     let info = match d.link.feature(3).and_then(|f| d.link.call(f, 0, &[])) {
                         Ok(reply) => reply,
                         Err(e) => {
                             last = e;
-                            break;
+                            continue;
                         }
                     };
                     if !matches_model(&info) {
@@ -176,7 +189,9 @@ impl Device {
                         }
                         continue;
                     }
-                    d.serial.copy_from_slice(&info[1..5]);
+                    d.link.limit(None);
+                    d.target =
+                        Binding::new(pid, d.link.addr, container, info[1..5].try_into().unwrap());
                     d.dpi = d.link.feature(0x2202)?;
                     d.rate = d.link.feature(0x8061)?;
                     d.memory = d.link.feature(0x8100)?;
@@ -245,6 +260,7 @@ impl Device {
             .ok()
             .and_then(|r| Battery::from_reply(&r));
         Ok(Mouse {
+            target: self.target,
             settings,
             steps,
             battery,
@@ -297,14 +313,15 @@ pub fn read_from(api: &HidApi) -> Res<Mouse> {
     Device::open(api)?.snapshot()
 }
 impl Session {
-    pub fn apply(&mut self, want: Settings) -> Res<()> {
-        self.configure(|_| want, false)
+    pub fn apply(&mut self, want: Settings, target: Binding) -> Res<()> {
+        self.configure(target, |_| want, false)
     }
-    pub fn apply_radio_rate(&mut self, hz: u16) -> Res<()> {
-        self.configure(|s| Settings { hz, ..s }, true)
+    pub fn apply_radio_rate(&mut self, hz: u16, target: Binding) -> Res<()> {
+        self.configure(target, |s| Settings { hz, ..s }, true)
     }
     fn configure(
         &mut self,
+        target: Binding,
         select: impl FnOnce(Settings) -> Settings,
         radio_only: bool,
     ) -> Res<()> {
@@ -312,18 +329,21 @@ impl Session {
         if radio_only && dev.link.addr == 255 {
             return Err(tr("Мышь переключилась на USB", "Mouse switched to USB").into());
         }
-        if self.0.is_some_and(|id| id != dev.serial) {
+        target.confirmed(dev.target)?;
+        if self
+            .0
+            .is_some_and(|id| id.local_key() != dev.target.local_key())
+        {
             return Err(tr("Уже активна другая мышь", "Another mouse is active").into());
         }
         let old = dev.snapshot()?;
         let want = select(old.settings);
-        dpi_params(want, &old.steps)?;
-        rate_index(old.mask, want.hz)?;
+        old.validate(want)?;
         if want == old.settings {
             return Ok(());
         }
         if old.onboard {
-            self.0 = Some(dev.serial);
+            self.0 = Some(dev.target);
             if let Err(e) = dev.change_mode(false) {
                 if dev.onboard() == Ok(true) {
                     self.0 = None;
@@ -349,9 +369,13 @@ impl Session {
         }
         Ok(())
     }
-    pub fn restore(&mut self) -> Res<()> {
+    pub fn restore(&mut self, target: Binding) -> Res<()> {
         let mut dev = Device::open(&HidApi::new().map_err(|e| e.to_string())?)?;
-        if self.0.is_some_and(|id| id != dev.serial) {
+        target.confirmed(dev.target)?;
+        if self
+            .0
+            .is_some_and(|id| id.local_key() != dev.target.local_key())
+        {
             return Err(tr("Подключена другая мышь", "A different mouse is connected").into());
         }
         if !dev.onboard()? {

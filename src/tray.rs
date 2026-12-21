@@ -10,11 +10,27 @@ static QUITTING: AtomicBool = AtomicBool::new(false);
 pub fn quitting() -> bool {
     QUITTING.load(Ordering::Relaxed)
 }
+static REFRESH: AtomicBool = AtomicBool::new(false);
+pub fn take_refresh() -> bool {
+    REFRESH.swap(false, Ordering::Relaxed)
+}
 static CHANGED: AtomicBool = AtomicBool::new(false);
 pub fn take_device_change() -> bool {
     CHANGED.swap(false, Ordering::Relaxed)
 }
 const DEVICES: [Kind; 2] = [Kind::Mouse, Kind::Headset];
+const ICONS: [Kind; 3] = [Kind::Mouse, Kind::Headset, Kind::App];
+fn icons(levels: [Option<Battery>; 2]) -> Vec<(Kind, Option<Battery>)> {
+    let mut active: Vec<_> = DEVICES
+        .into_iter()
+        .zip(levels)
+        .filter(|(_, level)| level.is_some())
+        .collect();
+    if active.is_empty() {
+        active.push((Kind::App, None))
+    }
+    active
+}
 static LEVELS: Mutex<[Option<Battery>; 2]> = Mutex::new([None, None]);
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::{
@@ -99,7 +115,7 @@ unsafe extern "system" fn proc(
                         &HSTRING::from(tr("Открыть R HUB", "Open R HUB")),
                     );
                     let levels = LEVELS.lock().map(|x| *x).unwrap_or_default();
-                    for (kind, b) in DEVICES.into_iter().zip(levels) {
+                    for (kind, b) in DEVICES.into_iter().zip(levels).filter(|(_, b)| b.is_some()) {
                         let line = kind.tip(b);
                         let _ = AppendMenuW(
                             menu,
@@ -112,7 +128,7 @@ unsafe extern "system" fn proc(
                         menu,
                         MF_STRING,
                         3,
-                        &HSTRING::from(tr("Обновить заряд", "Refresh batteries")),
+                        &HSTRING::from(tr("Обновить устройства", "Refresh devices")),
                     );
                     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
                     let _ = AppendMenuW(menu, MF_STRING, 2, &HSTRING::from(tr("Выйти", "Quit")));
@@ -135,7 +151,7 @@ unsafe extern "system" fn proc(
                         QUITTING.store(true, Ordering::Relaxed);
                         let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                     } else if selection == 3 {
-                        CHANGED.store(true, Ordering::Relaxed);
+                        REFRESH.store(true, Ordering::Relaxed);
                     }
                 }
             }
@@ -196,20 +212,29 @@ impl Tray {
     fn register(hwnd: HWND) -> Option<Self> {
         let me = Self(hwnd.0 as isize);
         let levels = LEVELS.lock().map(|x| *x).unwrap_or_default();
-        let mut ok = false;
-        for (k, b) in DEVICES.into_iter().zip(levels) {
-            ok |= me.send(NIM_ADD, k, b) || me.send(NIM_MODIFY, k, b)
-        }
-        ok.then_some(me)
+        me.sync(levels).then_some(me)
     }
-    // Never hide the window if Explorer lost both icons.
+    fn sync(self, levels: [Option<Battery>; 2]) -> bool {
+        let active = icons(levels);
+        let mut ok = false;
+        for &(kind, battery) in &active {
+            ok |= self.send(NIM_MODIFY, kind, battery) || self.send(NIM_ADD, kind, battery);
+        }
+        // Keep a way back into the app even if Explorer rejects a replacement.
+        if ok {
+            for kind in ICONS {
+                if !active.iter().any(|(k, _)| *k == kind) {
+                    unsafe {
+                        let _ = Shell_NotifyIconW(NIM_DELETE, &self.data(kind, ""));
+                    }
+                }
+            }
+        }
+        ok
+    }
     pub fn try_hide(self) -> bool {
         let levels = LEVELS.lock().map(|x| *x).unwrap_or_default();
-        let mut available = false;
-        for (k, b) in DEVICES.into_iter().zip(levels) {
-            available |= self.send(NIM_MODIFY, k, b) || self.send(NIM_ADD, k, b);
-        }
-        if !available {
+        if !self.sync(levels) {
             crate::diagnostics::event("tray: unavailable");
             return false;
         }
@@ -224,19 +249,13 @@ impl Tray {
     }
     pub fn refresh_language(self) {
         let levels = LEVELS.lock().map(|x| *x).unwrap_or_default();
-        for (k, b) in DEVICES.into_iter().zip(levels) {
-            self.send(NIM_MODIFY, k, b);
-        }
+        self.sync(levels);
     }
     pub fn update(self, levels: [Option<Battery>; 2]) {
         if let Ok(mut old) = LEVELS.lock() {
             *old = levels
         }
-        for (k, b) in DEVICES.into_iter().zip(levels) {
-            if !self.send(NIM_MODIFY, k, b) {
-                self.send(NIM_ADD, k, b);
-            }
-        }
+        self.sync(levels);
     }
     pub fn notify_low(self, levels: [Option<Battery>; 2], warn: [bool; 2]) {
         let mut lines = Vec::new();
@@ -273,10 +292,27 @@ impl Tray {
     }
     pub fn remove(self) {
         unsafe {
-            for k in DEVICES {
+            for k in ICONS {
                 let _ = Shell_NotifyIconW(NIM_DELETE, &self.data(k, ""));
             }
             let _ = RemoveWindowSubclass(self.hwnd(), Some(proc), KEY);
         }
     }
+}
+
+#[test]
+fn tray_only_shows_real_batteries_or_one_app_icon() {
+    let level = Some(Battery {
+        pct: 51,
+        charging: false,
+    });
+    assert_eq!(icons([None, None]), [(Kind::App, None)]);
+    assert_eq!(Kind::App.tip(None), "R HUB");
+    assert!(badge::pixels(Kind::App, None, 16, false).contains(&0xffff6b40));
+    assert_eq!(icons([None, level]), [(Kind::Headset, level)]);
+    assert_eq!(icons([level, None]), [(Kind::Mouse, level)]);
+    assert_eq!(
+        icons([level, level]),
+        [(Kind::Mouse, level), (Kind::Headset, level)]
+    );
 }

@@ -1,5 +1,5 @@
 //! PRO X 2 / Centurion. All commands are addressed to the paired subdevice.
-use crate::lang::tr;
+use crate::{hidpp::Binding, lang::tr};
 use crate::{Battery, Res};
 use hidapi::{HidApi, HidDevice};
 use serde::{Deserialize, Serialize};
@@ -14,8 +14,17 @@ pub struct Settings {
     pub noise: Option<bool>,
     pub eq: Option<[i8; 5]>,
 }
+impl Settings {
+    pub fn matches(self, actual: Self) -> bool {
+        (self.eq.is_none() || self.eq == actual.eq)
+            && (self.tone.is_none() || self.tone == actual.tone)
+            && (self.noise.is_none() || self.noise == actual.noise)
+            && (self.sleep.is_none() || self.sleep == actual.sleep)
+    }
+}
 #[derive(Clone, Debug)]
 pub struct Headset {
+    pub target: Binding,
     pub battery: Battery,
     pub settings: Settings,
 }
@@ -75,6 +84,7 @@ fn current_eq(mut read: impl FnMut(u8) -> Res<Vec<u8>>) -> Res<eq::Bands> {
     eq::Bands::decode(&read(READ_ACTIVE)?)
 }
 struct Link {
+    target: Binding,
     dev: HidDevice,
     b: u8,
 }
@@ -82,6 +92,7 @@ impl Link {
     fn open(api: &HidApi) -> Res<Self> {
         let mut list = api.device_list().filter(|d| {
             d.vendor_id() == 0x46d
+                && matches!(d.bus_type(), hidapi::BusType::Usb)
                 && d.product_id() == RECEIVER
                 && d.usage_page() == 0xffa0
                 && d.usage() == 1
@@ -112,7 +123,11 @@ impl Link {
                 break;
             }
             if n >= 8 && r[..5] == [0x51, 6, 0, 0, 1] && r[5] != 0 {
-                return Ok(Self { dev, b: r[5] });
+                return Ok(Self {
+                    dev,
+                    b: r[5],
+                    target: Binding::usb(info),
+                });
             }
         }
         Err(tr("Приёмник не ответил", "Receiver did not respond").into())
@@ -193,7 +208,11 @@ impl Link {
             noise: self.noise().ok().map(|s| s.1),
             eq: self.equalizer().ok().map(|s| s.1.gains),
         };
-        Ok(Headset { battery, settings })
+        Ok(Headset {
+            battery,
+            settings,
+            target: self.target,
+        })
     }
 }
 pub fn read() -> Res<Headset> {
@@ -203,11 +222,25 @@ pub fn read_from(api: &HidApi) -> Res<Headset> {
     Link::open(api)?.state()
 }
 /// None in a patch means leave this parameter untouched.
-pub fn apply(patch: Settings) -> Res<()> {
+pub fn validate(patch: Settings) -> Res<()> {
+    if patch.tone.is_some_and(|n| n > 100)
+        || patch
+            .eq
+            .is_some_and(|eq| eq.iter().any(|v| !(-12..=12).contains(v)))
+    {
+        return Err(tr("Проверьте значения звука", "Check audio settings").into());
+    }
+    Ok(())
+}
+pub fn apply(patch: Settings, target: Option<Binding>) -> Res<()> {
+    validate(patch)?;
     if patch == Settings::default() {
         return Ok(());
     }
     let l = Link::open(&HidApi::new().map_err(|e| e.to_string())?)?;
+    target
+        .ok_or(tr("Нет подключения к гарнитуре", "Headset disconnected"))?
+        .confirmed(l.target)?;
     if let Some(n) = patch.sleep {
         let (f, old) = l.sleep()?;
         if old != n {
@@ -218,9 +251,6 @@ pub fn apply(patch: Settings) -> Res<()> {
         }
     }
     if let Some(n) = patch.tone {
-        if n > 100 {
-            return Err(tr("Допустимо от 0 до 100%", "Use a value between 0 and 100%").into());
-        }
         let (f, old) = l.tone()?;
         if old != n {
             l.call(f, 1, &[1, n])?;

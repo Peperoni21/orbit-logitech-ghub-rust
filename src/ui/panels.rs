@@ -4,7 +4,7 @@ use crate::{
     mouse::{self, RATES},
 };
 
-fn dpi_row(ui: &mut Ui, o: Pos2, w: f32, title: &str, v: &mut u16, steps: &[u16]) {
+pub(super) fn dpi_row(ui: &mut Ui, o: Pos2, w: f32, title: &str, v: &mut u16, steps: &[u16]) {
     if steps.is_empty() {
         return;
     }
@@ -14,7 +14,7 @@ fn dpi_row(ui: &mut Ui, o: Pos2, w: f32, title: &str, v: &mut u16, steps: &[u16]
     let response = ui.put(
         r,
         DragValue::new(&mut tmp)
-            .range(100..=44000)
+            .range(steps[0]..=steps[steps.len() - 1])
             .suffix(" DPI")
             .speed(5.)
             .update_while_editing(false),
@@ -71,6 +71,59 @@ fn dpi_row(ui: &mut Ui, o: Pos2, w: f32, title: &str, v: &mut u16, steps: &[u16]
     p.circle_filled(handle, 7.5, TEXT);
     p.circle_stroke(handle, 7.5, Stroke::new(1_f32, SIDE));
 }
+pub(super) fn dpi_presets(ui: &mut Ui, o: Pos2, w: f32, value: &mut u16, steps: &[u16]) {
+    let picks = [400, 800, 1200, 1600, 3200];
+    if let Some(i) = group(
+        ui,
+        box_at(o, 0., 79., w, 36.),
+        &["400", "800", "1200", "1600", "3200"],
+        picks.iter().position(|&n| n == *value),
+        ACCENT,
+    ) {
+        *value = mouse::nearest(steps, picks[i]);
+    }
+}
+pub(super) fn polling(ui: &mut Ui, o: Pos2, w: f32, hz: &mut u16, rates: &[u16]) {
+    let p = ui.painter().clone();
+    line(&p, o, w, 145.);
+    heading(&p, o + vec2(0., 174.), tr("Частота опроса", "Polling rate"));
+    if *hz > 0 {
+        let interval = 1000. / *hz as f32;
+        right(
+            &p,
+            o + vec2(w, 174.),
+            &tr_format!(
+                "{} Гц   /   {interval} мс",
+                "{} Hz   /   {interval} ms",
+                *hz
+            ),
+            14.,
+            SOFT,
+        );
+    }
+    let strings: Vec<_> = rates.iter().map(|n| n.to_string()).collect();
+    if !rates.is_empty() {
+        if let Some(i) = group(
+            ui,
+            box_at(o, 0., 199., w, 38.),
+            &strings.iter().map(String::as_str).collect::<Vec<_>>(),
+            rates.iter().position(|n| *n == *hz),
+            ACCENT,
+        ) {
+            *hz = rates[i]
+        }
+    } else {
+        label(
+            &p,
+            o + vec2(0., 218.),
+            tr("Изменение недоступно", "No selectable rates"),
+            14.,
+            MUTED,
+            false,
+        )
+    }
+    line(&p, o, w, 261.);
+}
 pub fn mouse_body(
     ui: &mut Ui,
     o: Pos2,
@@ -118,34 +171,8 @@ pub fn mouse_body(
             &m.steps,
         );
     } else {
-        let picks = [400, 800, 1200, 1600, 3200];
-        if let Some(i) = group(
-            ui,
-            box_at(o, 0., 79., w, 36.),
-            &["400", "800", "1200", "1600", "3200"],
-            picks.iter().position(|&n| n == s.x),
-            ACCENT,
-        ) {
-            s.x = mouse::nearest(&m.steps, picks[i]);
-        }
+        dpi_presets(ui, o, w, &mut s.x, &m.steps);
         s.y = s.x;
-    }
-    let p = ui.painter().clone();
-    line(&p, o, w, 145.);
-    heading(&p, o + vec2(0., 174.), tr("Частота опроса", "Polling rate"));
-    if s.hz > 0 {
-        let interval = 1000. / s.hz as f32;
-        right(
-            &p,
-            o + vec2(w, 174.),
-            &tr_format!(
-                "{} Гц   /   {interval} мс",
-                "{} Hz   /   {interval} ms",
-                s.hz
-            ),
-            14.,
-            SOFT,
-        );
     }
     let rates: Vec<_> = RATES
         .iter()
@@ -153,28 +180,8 @@ pub fn mouse_body(
         .filter(|(i, _)| m.mask & (1 << i) != 0)
         .map(|(_, n)| *n)
         .collect();
-    let strings: Vec<_> = rates.iter().map(|n| n.to_string()).collect();
-    if !rates.is_empty() {
-        if let Some(i) = group(
-            ui,
-            box_at(o, 0., 199., w, 38.),
-            &strings.iter().map(String::as_str).collect::<Vec<_>>(),
-            rates.iter().position(|n| *n == s.hz),
-            ACCENT,
-        ) {
-            s.hz = rates[i]
-        }
-    } else {
-        label(
-            &p,
-            o + vec2(0., 218.),
-            tr("Изменение недоступно", "No selectable rates"),
-            14.,
-            MUTED,
-            false,
-        )
-    }
-    line(&p, o, w, 261.);
+    polling(ui, o, w, &mut s.hz, &rates);
+    let p = ui.painter().clone();
     heading(
         &p,
         o + vec2(0., 289.),

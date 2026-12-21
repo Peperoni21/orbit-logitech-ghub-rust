@@ -150,7 +150,75 @@ fn headset(u: f32, v: f32) -> Option<f32> {
     l
 }
 
+// Asymmetric, graphite shell with a DPI button and braided cable.
+fn wired(u: f32, v: f32) -> Option<f32> {
+    let x = 0.81 * u + 0.586 * (v - 6.);
+    let y = -0.586 * u + 0.81 * (v - 6.);
+    if y < -71. {
+        let t = -y - 71.;
+        let d = (x - 0.017 * t * t).abs();
+        if t < 9. && d < 4. {
+            return Some(76. - d * 11.);
+        }
+        if d < 2.6 {
+            return Some(126. - d * 21. + (t * 3.).cos() * 11.);
+        }
+        return None;
+    }
+    let t = y / 73.;
+    let offset = 2. + 3.5 * t + 1.5 * (t * 3.).sin();
+    let a = (x - offset) / (39. + 3. * t + 2. * (t * 5.).sin() - 3. * (-t * t * 10.).exp());
+    let shell = a.abs().powf(2.6) + t.abs().powf(if t < 0. { 5.5 } else { 2.9 });
+    if x < -31. && x > -40. && ((-24. ..-8.).contains(&y) || (-6. ..9.).contains(&y)) {
+        return Some(if x < -38. { 140. } else { 38. });
+    }
+    if shell > 1. {
+        return None;
+    }
+    if capsule(x, y + 43., 5., 8.) {
+        return Some(45. + (y * 2.9).cos() * 12. + (1. - x.abs() / 5.) * 24.);
+    }
+    if capsule(x, y + 43., 6.4, 8.) {
+        return Some(193.);
+    }
+    if capsule(x, y + 43., 8., 9.) {
+        return Some(13.);
+    }
+    if capsule(x, y + 12., 4.7, 3.8) {
+        return Some(68. - x * 5.);
+    }
+    if capsule(x, y + 12., 6.2, 4.2) {
+        return Some(15.);
+    }
+    if y < 1. && x.abs() < 1.2 || (y + 2. + 9. * a.abs().powi(3)).abs() < 0.8 {
+        return Some(15.);
+    }
+    if art::mark((x - 5.) * 1.65 + 15., (y - 37.) * 1.65 + 14.) {
+        return Some(203. - x * 2.);
+    }
+    let mut l = 43. + 41. * (1. - shell).sqrt() - 19. * a - 13. * t;
+    if a.abs() > 0.86 && y < 32. {
+        l -= 22.
+    }
+    if shell > 0.945 {
+        l += 47.
+    }
+    Some(l)
+}
+
+pub fn wired_texture(ctx: &Context) -> TextureHandle {
+    rasterize(ctx, "G403 HERO", wired)
+}
+
 pub fn texture(ctx: &Context, is_mouse: bool) -> TextureHandle {
+    if is_mouse {
+        rasterize(ctx, "mouse", mouse)
+    } else {
+        rasterize(ctx, "headset", headset)
+    }
+}
+
+fn rasterize(ctx: &Context, name: &str, sample: fn(f32, f32) -> Option<f32>) -> TextureHandle {
     let mut pixels = Vec::with_capacity(400 * 400);
     for j in 0..400 {
         for i in 0..400 {
@@ -159,7 +227,7 @@ pub fn texture(ctx: &Context, is_mouse: bool) -> TextureHandle {
             for (dx, dy) in [(0.25, 0.25), (0.75, 0.75)] {
                 let x = (i as f32 + dx) * 0.5 - 100.;
                 let y = (j as f32 + dy) * 0.5 - 100.;
-                if let Some(value) = if is_mouse { mouse(x, y) } else { headset(x, y) } {
+                if let Some(value) = sample(x, y) {
                     lum += value;
                     hits += 1;
                 }
@@ -179,7 +247,7 @@ pub fn texture(ctx: &Context, is_mouse: bool) -> TextureHandle {
         }
     }
     ctx.load_texture(
-        if is_mouse { "mouse" } else { "headset" },
+        name,
         ColorImage::new([400, 400], pixels),
         TextureOptions::LINEAR,
     )

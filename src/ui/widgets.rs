@@ -206,7 +206,12 @@ pub fn nav_item(
         if active { ACCENT } else { ink },
     );
     if let Some((subtitle, low)) = subtitle {
-        label(p, c + vec2(46., -10.), title, 15., ink, true);
+        let max = (r.width() - 62.).max(48.);
+        let shortened = fit(p, title, max, font(15., true));
+        label(p, c + vec2(46., -10.), &shortened, 15., ink, true);
+        if shortened != title {
+            resp.clone().on_hover_text(title);
+        }
         label(
             p,
             c + vec2(46., 11.),
@@ -230,4 +235,20 @@ pub fn bar_title(ui: &mut Ui, o: Pos2, w: f32, name: &str, sub: &str) {
     label(ui.painter(), o + vec2(0., 54.), name, 31., TEXT, true);
     paragraph(ui.painter(), o + vec2(0., 85.), w, sub, SOFT);
     line(ui.painter(), o, w, 132.);
+}
+
+pub fn fit(p: &Painter, s: &str, width: f32, font: FontId) -> String {
+    let fits = |t: &str| p.layout_no_wrap(t.into(), font.clone(), TEXT).size().x <= width;
+    if fits(s) {
+        return s.to_owned();
+    }
+    let mut name = String::new();
+    for ch in s.chars() {
+        name.push(ch);
+        if !fits(&format!("{name}…")) {
+            name.pop();
+            break;
+        }
+    }
+    format!("{}…", name.trim_end())
 }

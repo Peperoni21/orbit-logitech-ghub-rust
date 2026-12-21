@@ -21,6 +21,7 @@ fn fixture() -> Hub {
             }),
         },
         mouse: Ok(mouse::Mouse {
+            target: crate::hidpp::Binding::sample(mouse::RADIO),
             address: 1,
             battery: Some(Battery {
                 pct: 87,
@@ -38,6 +39,7 @@ fn fixture() -> Hub {
             mask: 127,
         }),
         headset: Ok(headset::Headset {
+            target: crate::hidpp::Binding::sample(headset::RECEIVER),
             battery: Battery {
                 pct: 68,
                 charging: false,
@@ -54,10 +56,14 @@ fn fixture() -> Hub {
         worker: Worker::dummy(),
         tray: Some(Tray::default()),
         draft: live.values(),
+        hero_draft: None,
         live: Some(live),
         prefs: Default::default(),
         recovery: Default::default(),
         disconnected: Default::default(),
+        held_mouse: None,
+        held_hero: None,
+        headset_binding: None,
         recovery_error: None,
         pending: None,
         split: false,
@@ -66,25 +72,25 @@ fn fixture() -> Hub {
         options: Default::default(),
         options_error: None,
         login: Ok(startup::State::Off),
-        images: [None, None],
+        images: [None, None, None],
         copied: false,
-        profiles: vec![],
-        name: String::new(),
-        save_error: None,
+        quick: library::Quick::new(crate::profiles::Library::memory(&[]), vec![]),
+        lights: Default::default(),
+        legacy_error: None,
         message: String::new(),
         warning: false,
-        confirm: None,
     };
 
     app.prefs.radio_hz = Some(4000);
     app.prefs.eq = app.draft.hardware.eq;
-    app.profiles = ["Competitive", "Music"]
+    let legacy: Vec<Profile> = ["Competitive", "Music"]
         .into_iter()
         .map(|name| Profile {
             name: name.into(),
             settings: app.draft,
         })
         .collect();
+    app.quick = library::Quick::new(crate::profiles::Library::memory(&legacy), legacy);
     app.recovery.before = app.draft;
     app.recovery.requested = app.draft;
     app
@@ -157,7 +163,6 @@ fn gallery() {
     let ctx = Context::default();
     style(&ctx);
     let mut renderer = EguiSoftwareRender::new(ColorFieldOrder::Bgra).with_caching(false);
-    let mut app = fixture();
     for suffix in ["en", "ru"] {
         crate::lang::preview(suffix == "en");
         for (page, screen) in [
@@ -165,11 +170,72 @@ fn gallery() {
             (Page::Headset, "sound"),
             (Page::Headset, "eq"),
             (Page::Devices, "devices"),
-            (Page::Profiles, "profiles"),
+            (Page::Mouse, "profiles"),
+            (Page::Devices, "keyboard"),
+            (Page::Devices, "mono"),
+            (Page::Devices, "other"),
+            (Page::Devices, "many"),
             (Page::Settings, "settings"),
             (Page::Mouse, "split"),
+            (Page::Hero, "g403"),
+            (Page::Hero, "detected"),
+            (Page::Devices, "empty"),
         ] {
-            app.page = page;
+            let mut app = fixture();
+            match screen {
+                "keyboard" | "mono" | "other" | "many" => {
+                    let mut live = fixture().live.unwrap();
+                    let list = live.devices.as_mut().unwrap();
+                    if screen == "other" {
+                        list.push(discovery::sample(0xc092))
+                    } else {
+                        list.push(discovery::keyboard(screen == "mono"))
+                    }
+                    if screen == "many" {
+                        list.extend(
+                            [0xc333, 0xc342, 0xc092, 0xc539, 0xface, 0xc08f]
+                                .into_iter()
+                                .map(discovery::sample),
+                        )
+                    }
+                    scan(&mut app, live)
+                }
+                "g403" => scan(&mut app, hero_live()),
+                "detected" => scan(&mut app, disconnected(Some(crate::hero::PID))),
+                "empty" => scan(&mut app, disconnected(None)),
+                _ => {}
+            }
+            app.page = if matches!(screen, "keyboard" | "mono" | "other" | "many") {
+                let live = app.live.as_ref().unwrap();
+                Page::Extra(discovery::extras(live.devices.as_ref().unwrap())[0].key)
+            } else {
+                page
+            };
+            if screen == "profiles" {
+                app.quick.manage(crate::profiles::Model::Superlight, 0)
+            }
+            if screen == "keyboard" {
+                use crate::profiles::{Model, Setting, Slot};
+                for (i, rgb) in [[255, 110, 60], [76, 218, 250], [58, 222, 159]]
+                    .into_iter()
+                    .enumerate()
+                {
+                    app.quick
+                        .slots
+                        .set(
+                            Model::keyboard(crate::lighting::sample(false).target),
+                            i,
+                            Some(Slot {
+                                name: String::new(),
+                                setting: Setting::Lighting(crate::lighting::Paint {
+                                    rgb,
+                                    brightness: 75,
+                                }),
+                            }),
+                        )
+                        .unwrap()
+                }
+            }
             app.eq = screen == "eq";
             app.split = screen == "split";
             app.draft = app.live.as_ref().unwrap().values();
@@ -182,7 +248,15 @@ fn gallery() {
                 app.draft.mouse.as_mut().unwrap().y = 1200;
                 app.message.clear();
             }
-            for (w, h, scale) in [(1040, 720, 1.5), (880, 708, 1.)] {
+            for (w, h, scale) in [
+                (1040, 720, 1.5),
+                (880, 708, 1.),
+                (900, 520, 1.),
+                (1440, 906, 1.),
+            ] {
+                if matches!(w, 900 | 1440) && screen != "mouse" {
+                    continue;
+                }
                 let (pxw, pxh) = ((w as f32 * scale) as usize, (h as f32 * scale) as usize);
                 let mut px = vec![0u8; pxw * pxh * 4];
                 for _ in 0..3 {
@@ -196,3 +270,153 @@ fn gallery() {
         }
     }
 }
+
+fn disconnected(pid: Option<u16>) -> Live {
+    let devices = pid
+        .into_iter()
+        .map(|pid| {
+            let mut d = discovery::sample(pid);
+            d.managed = false;
+            d.peers.clear();
+            d
+        })
+        .collect();
+    Live {
+        devices: Ok(devices),
+        mouse: Err("offline".into()),
+        headset: Err("offline".into()),
+        audio: Default::default(),
+    }
+}
+fn scan(app: &mut Hub, live: Live) {
+    app.accept(Update {
+        live,
+        task: Task::Scan,
+        result: Ok(()),
+        prefs: Default::default(),
+    })
+}
+fn rendered(app: &mut Hub) -> String {
+    let ctx = Context::default();
+    style(&ctx);
+    let mut text = String::new();
+    for _ in 0..3 {
+        text.clear();
+        for shape in frame(&ctx, app, vec2(1040., 720.), 1., vec![]).shapes {
+            if let Shape::Text(t) = shape.shape {
+                text.push_str(t.galley.text());
+                text.push('\n');
+            }
+        }
+    }
+    text
+}
+#[test]
+fn discovery_empty_has_no_demo_devices() {
+    let mut app = fixture();
+    scan(&mut app, disconnected(None));
+    let text = rendered(&mut app);
+    assert!(
+        !text.contains("SUPERLIGHT") && !text.contains("PRO X 2"),
+        "unexpected device on empty PC: {text}"
+    );
+}
+#[test]
+fn discovery_g403_is_the_only_mouse() {
+    let mut app = fixture();
+    app.live = None;
+    app.page = Page::Devices;
+    app.draft = Draft::default();
+    scan(&mut app, disconnected(Some(0xc08f)));
+    let text = rendered(&mut app);
+    assert!(
+        text.contains("G403 HERO") && !text.contains("SUPERLIGHT") && !text.contains("PRO X 2"),
+        "wrong hardware: {text}"
+    );
+}
+
+fn hero_live() -> Live {
+    let mut live = disconnected(Some(crate::hero::PID));
+    let device = &mut live.devices.as_mut().unwrap()[0];
+    device.managed = true;
+    device.hero = Some(Ok(crate::hero::State {
+        target: crate::hidpp::Binding::sample(crate::hero::PID),
+        current: crate::hero::Values {
+            dpi: 800,
+            hz: Some(1000),
+        },
+        rates: vec![125, 250, 500, 1000],
+        steps: (100..=25600).step_by(50).collect(),
+        onboard: true,
+    }));
+    live
+}
+#[test]
+fn discovery_startup_and_unplug_never_show_unrelated_devices() {
+    let mut app = fixture();
+    app.live = None;
+    app.page = Page::Devices;
+    app.pending = Some(Task::Scan);
+    app.draft = Draft::default();
+    let blank = rendered(&mut app);
+    assert!(!blank.contains("SUPERLIGHT") && !blank.contains("PRO X 2") && !blank.contains("G403"));
+    let live = hero_live();
+    let report = discovery::report(live.devices.as_ref().unwrap());
+    assert!(
+        report.contains("g403=dpi+rate") && !report.contains("800 DPI") && !report.contains("1000")
+    );
+    assert!(live.tip().contains("G403 HERO") && !live.tip().contains("PRO X"));
+    scan(&mut app, live);
+    assert!(app.page == Page::Hero);
+    let view = rendered(&mut app);
+    assert!(
+        view.contains("G403 HERO") && view.contains("800 DPI") && view.contains("125"),
+        "{view}"
+    );
+    assert!(!view.contains("SUPERLIGHT") && !view.contains("PRO X 2") && !view.contains("8000"));
+    app.hero_draft.as_mut().unwrap().dpi = 1600;
+    let mut changed = hero_live();
+    changed.devices.as_mut().unwrap()[0]
+        .hero
+        .as_mut()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .current
+        .hz = Some(500);
+    scan(&mut app, changed);
+    assert_eq!(
+        app.hero_draft,
+        Some(crate::hero::Values {
+            dpi: 1600,
+            hz: Some(500)
+        })
+    );
+    scan(&mut app, disconnected(None));
+    assert!(app.page == Page::Devices && app.hero_draft.is_none());
+    assert!(!rendered(&mut app).contains("G403"));
+}
+#[test]
+fn discovery_only_connected_pro_x_device_has_navigation() {
+    let mut app = fixture();
+    let mut hs = fixture().live.unwrap();
+    hs.mouse = Err("offline".to_owned());
+    scan(&mut app, hs);
+    assert!(app.page == Page::Headset);
+    let view = rendered(&mut app);
+    assert!(view.contains("PRO X 2") && !view.contains("SUPERLIGHT"));
+    let mut mouse = fixture().live.unwrap();
+    mouse.headset = Err("offline".to_owned());
+    mouse.devices = Ok(vec![discovery::sample(0xc54d)]);
+    scan(&mut app, mouse);
+    assert!(app.page == Page::Mouse);
+    let view = rendered(&mut app);
+    assert!(!view.contains("PRO X 2") && view.contains("SUPERLIGHT"));
+    app.page = Page::Settings;
+    scan(&mut app, disconnected(None));
+    assert!(app.page == Page::Settings);
+}
+
+#[cfg(test)]
+#[path = "slot_tests.rs"]
+mod slot_tests;

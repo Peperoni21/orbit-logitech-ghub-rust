@@ -3,36 +3,64 @@
 </p>
 <h1 align="center">R HUB · A Logitech G HUB alternative in Rust</h1>
 <p align="center">
-  Adjust mouse sensitivity, tune headset EQ and check both batteries in the Windows tray.<br>
+  Switch mouse profiles, set keyboard lighting and tune headset EQ.<br>
   <strong>Windows x64 &nbsp;·&nbsp; Portable &nbsp;·&nbsp; English / Русский &nbsp;·&nbsp; GPL-3.0-or-later</strong>
 </p>
 <p align="center">
-  <a href="https://github.com/Peperoni21/orbit-logitech-ghub-rust/releases/download/v1.0.0/R-HUB-1.0.0.exe"><strong>Download R HUB 1.0.0 (.exe)</strong></a>
+  <a href="https://github.com/Peperoni21/orbit-logitech-ghub-rust/releases/download/v1.0.0/R-HUB-1.0.0.exe"><strong>Previous release · 1.0.0 (.exe)</strong></a>
   &nbsp; · &nbsp; <a href="https://github.com/Peperoni21/orbit-logitech-ghub-rust/releases/tag/v1.0.0">Release notes</a>
   &nbsp; · &nbsp; <a href="README.ru.md">На русском</a>
   &nbsp; · &nbsp; <a href="CHANGELOG.md">Changelog</a>
   &nbsp; · &nbsp; <a href="https://github.com/Peperoni21/orbit-logitech-ghub-rust/issues">Report a bug</a>
 </p>
 
+**[Build R HUB 1.1.0 from source](#build-from-source)** for per-device profiles, automatic discovery and experimental keyboard lighting. The previous Windows download above is version 1.0.0.
+
 ![R HUB mouse settings with sample battery and DPI readings](docs/overview-en.png)
 
-R HUB, formerly Orbit, talks directly to Logitech LIGHTSPEED receivers. It runs locally on Windows without a separate service, account or telemetry. The app renders on demand and skips drawing while hidden.
+R HUB, formerly Orbit, talks directly to Logitech USB devices and LIGHTSPEED receivers. It runs locally on Windows without a separate service, account or telemetry. The app renders on demand and skips drawing while hidden.
 
 | Device | Controls |
 | --- | --- |
 | **G PRO X SUPERLIGHT 2** | Linked or independent X/Y DPI, polling rates from 125 to 8,000 Hz where available, lift-off distance and return to onboard mode |
 | **G PRO X 2 LIGHTSPEED** | Five-band EQ (±12 dB), sidetone, microphone noise reduction, sleep timer, Windows volume and mute |
-| **Both** | Battery and charging status, local profiles, change history, optional restore on reconnect and low-battery notifications |
+| **Both PRO X models** | Battery and charging status, local profiles, change history, optional restore on reconnect and low-battery notifications |
+| **G403 HERO · USB** | Detection by USB ID. Experimental single-axis DPI and 125–1,000 Hz polling options depend on the HID++ replies. |
+| **Compatible keyboards** | Experimental fixed colour and brightness for the primary keys. Monochrome models expose brightness only. |
 | **Other Logitech devices** | Detection and read-only information, including battery percentages on compatible HID++ models |
 
 ## First run
 
-1. [Download the portable Windows x64 executable](https://github.com/Peperoni21/orbit-logitech-ghub-rust/releases/download/v1.0.0/R-HUB-1.0.0.exe) and keep it in a permanent folder. The executable is unsigned. Compare its SHA-256 with the [release notes](https://github.com/Peperoni21/orbit-logitech-ghub-rust/releases/tag/v1.0.0).
+1. Keep the unsigned portable `R-HUB-1.1.0.exe` in a permanent folder or [build it from source](#build-from-source).
 2. Quit Orbit or an older R HUB from its tray menu. Quit G HUB, too. Its agent can reapply different settings.
-3. Plug in the receivers, turn on the headset, wake the mouse and run R HUB. Press **F5** to refresh. Choose **Settings → Language** to switch between English and Russian.
+3. Connect your Logitech devices over USB or LIGHTSPEED and run R HUB. Press **F5** to refresh. Choose **Settings → Language** to switch between English and Russian.
 4. Select a device, edit its settings and click **Apply**. An orange dot marks a device with unsaved edits. Switching pages keeps the edits. **Discard** affects only the selected device.
 
-### Mouse and headset
+### Switch profiles in one click
+
+Each supported device has five numbered buttons. Click an empty number to save the settings shown, including edits. Click a saved number to apply just that device's settings. Right-click a number or choose **•••** to name, replace or clear a slot. The same menu lets you recover edits from before a quick switch.
+
+These are local presets. Onboard memory stays intact. A headset preset applies the hardware settings and leaves Windows volume and mute alone. The mouse and headset use separate banks per model. The keyboard bank also uses a local device key.
+
+![Five slots on a device page and the profile editor](docs/profiles-en.png)
+
+### Keyboard lighting
+
+Select a colour and brightness, then choose **Apply** or save a slot. R HUB checks the keyboard model, HID++ features, key zone and fixed effect before enabling controls. Experimental candidates include G213, G413, G512/G513, G815, G915 and selected G515 and G915 X variants. Firmware and connection type matter. [Protocol checks and exact IDs](docs/DISCOVERY.md#keyboard-lighting)
+
+![G815 colour and brightness preview with sample profiles](docs/keyboard-en.png)
+
+Brightness scales the RGB values within the keyboard's physical brightness limit. On HID++ 8071 devices the preview shows the requested colour or last send. The device does not report the displayed colour. **Release control** hands the lighting back to the keyboard. R HUB also attempts this on a normal exit and at the first background scan after five minutes of Windows inactivity. A forced exit or unplug can interrupt cleanup. Reconnect the keyboard if needed. Keyboard controls were tested with simulated replies.
+
+### G403 HERO
+
+A wired [G403 HERO](https://github.com/libratbag/libratbag/blob/master/data/devices/logitech-g403-hero.device) appears even if the device does not reply to settings requests. If the controls are unavailable, close G HUB, connect a single mouse of this model and press **F5**. Check **All devices → Copy report** for the `g403=` result.
+
+**Apply** switches to software mode. To return to the stored profile, choose **Use onboard mode**. This model has no battery indicator or automatic restore. The controls have been tested with simulated replies only.
+
+![G403 HERO showing sample DPI and polling rate](docs/g403-en.png)
+
+### PRO X mouse and headset
 
 Click the DPI value to type a number. The slider gives more space to lower sensitivities. Select **Split X / Y** for independent axes. The interval shown next to the polling rate is calculated from the selected rate.
 
@@ -49,9 +77,15 @@ Windows must expose the PRO X 2 endpoints for their controls to appear. R HUB ne
 
 </details>
 
+## Resizing the window
+
+The sidebar and controls share a single outlined frame, centred in wide windows. In a short window, scroll the settings while **Apply** and **Discard** remain in the footer.
+
+![Bounded R HUB layout in a wide window](docs/wide-en.png)
+
 ## Windows and the tray
 
-**Closing the window keeps R HUB in the tray by default.** Left-click either battery icon or launch the executable again to bring the window back. Right-click either icon to see both levels, refresh, or **Quit**. If both icons are unavailable, closing exits the app. Check the Windows tray overflow if the icons are hidden.
+**Closing the window keeps R HUB in the tray by default.** Each available PRO X battery gets its own icon. With no battery readings, a single R HUB icon opens the app. Right-click for **Refresh devices** or **Quit**. If Windows rejects all icons, closing exits the app.
 
 <img src="docs/tray.png" width="360" alt="Mouse and headset battery icons on light and dark taskbars">
 
@@ -63,18 +97,19 @@ Choose a **Low battery** threshold of 5%, 10%, 15% or 20%. Alerts are off by def
 
 ## Profiles and recovery
 
-**Profiles** saves the values in both editors. Load a profile or choose **Before changes** or **Last sent** to review settings before applying them. To restore a wireless rate or EQ when a device reconnects, first apply it, then enable the matching switch under **Profiles**. R HUB stores confirmed values only. Returning to onboard mode disables wireless rate restoration.
+Under **•••** on a PRO X device, choose **Before changes**, **Last sent** or **Legacy profiles** to review values before applying them. R HUB initially splits the first five compatible legacy profiles for each device. Saving a slot creates `slots.json` and keeps the original `profiles.json` available for manual review.
+
+To restore wireless rate or EQ when a device reconnects, first apply it, then use the checkbox in **•••**. **Settings** lets you disable either restore even when the device is offline. Returning the SUPERLIGHT 2 to onboard mode disables wireless rate restoration. **F5** and the tray refresh perform a read-only scan.
 
 <details>
 <summary><strong>Profiles, local files and upgrading from Orbit</strong></summary>
-
-![Profiles with example presets](docs/profiles-en.png)
 
 R HUB writes to `%LOCALAPPDATA%\R HUB\`. Until you save each file there, it reads that file from `%LOCALAPPDATA%\Orbit\` if available. This includes previously enabled automatic restoration. Keep the old folder until you have backed up both locations.
 
 | File | Contents |
 | --- | --- |
-| `profiles.json` | Named presets |
+| `slots.json` | Five independent quick slots per bank, with a local identifier for each keyboard |
+| `profiles.json` | Legacy joint profiles, read only |
 | `recovery.json` | Settings before the last manual change and the last request for each device |
 | `reconnect.json` | Optional wireless rate and EQ restoration |
 | `language.json`, `app.json` | Language, close behavior and battery alerts |
@@ -83,7 +118,9 @@ R HUB writes to `%LOCALAPPDATA%\R HUB\`. Until you save each file there, it read
 
 ## Discovery and troubleshooting
 
-**All devices** lists Logitech HID interfaces grouped by Windows container, bus and product ID. A detected receiver can have no awake peers. **Controls** indicates a supported device, **Read only** indicates a responding peer and **Detected** means Windows can see the interface. Check [device identification and sources](docs/DISCOVERY.md) for the model list.
+R HUB includes 451 [USB ID Repository](https://usb-ids.gowdy.us/read/UD/046d) labels, supplemented by model-specific checks. Unknown devices can appear by name or product ID. The number of labels does not imply support for that many controls.
+
+**All devices** lists Logitech HID interfaces grouped by Windows container, bus and product ID. R HUB hides virtual input devices and the extra G403 HID collection from the list but keeps them in the report. A detected receiver can have no awake peers. **Controls** indicates a supported device, **Read only** indicates a responding peer and **Detected** means Windows can see the interface. Check [device identification and sources](docs/DISCOVERY.md) for the model list.
 
 ![All devices with example receiver slots](docs/devices-en.png)
 
@@ -119,7 +156,7 @@ Keep G HUB if you need firmware updates, button remapping, macros, game switchin
 
 The mouse can switch to software mode when you apply settings, which may change how its buttons behave. R HUB leaves onboard profiles intact. The headset EQ uses the active slot. R HUB does not explicitly save EQ to flash.
 
-If a device rejects an update, some earlier settings may already have taken effect. Refresh and check the values. In Profiles, choose **Before changes** or **Last sent**, review the values and apply them to the affected device.
+If a device rejects an update, some earlier settings may already have taken effect. Refresh and check the values. Under **•••** on the PRO X page, choose **Before changes** or **Last sent**, review the values and apply them to the affected device.
 
 </details>
 
@@ -132,11 +169,11 @@ cargo build --locked --release
 .\target\release\rhub.exe
 ```
 
-Run `.\R-HUB-1.0.0.exe --tray` to start hidden. For a read-only device report, run `.\R-HUB-1.0.0.exe --status | Out-String` in PowerShell from the executable's directory.
+Run `.\R-HUB-1.1.0.exe --tray` to start hidden. For a read-only device report, run `.\R-HUB-1.1.0.exe --status | Out-String` in PowerShell from the executable's directory.
 
 ### How it works
 
-The [mouse module](src/mouse.rs) uses HID++. The [headset module](src/headset.rs) uses Centurion and the [audio module](src/audio.rs) uses Windows Core Audio. A [worker thread](src/control.rs) handles device I/O. The [egui window](src/desktop.rs) renders on demand and skips drawing when hidden. See the [discovery notes](docs/DISCOVERY.md) and [protocol notes in Russian](docs/PROTOCOLS.md) for packet layouts and references.
+The [SUPERLIGHT 2](src/mouse.rs) and [G403 HERO](src/hero.rs) drivers use HID++. The [headset module](src/headset.rs) uses Centurion and the [audio module](src/audio.rs) uses Windows Core Audio. A [worker thread](src/control.rs) handles device I/O. The [egui window](src/desktop.rs) renders on demand and skips drawing when hidden. See the [1.1 review](docs/REVIEW-1.1.md), [device research](docs/DEVICE-RESEARCH.md), [discovery notes](docs/DISCOVERY.md) and [protocol notes in Russian](docs/PROTOCOLS.md) for packet layouts and references.
 
 The [UI gallery test](src/ui/preview.rs) renders these screenshots with sample readings, including battery values and profile names. It uses the same software renderer as the Windows app.
 

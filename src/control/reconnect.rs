@@ -29,14 +29,21 @@ impl Preferences {
     }
     pub fn after_success(&mut self, task: Task, live: &Live) {
         match task {
-            Task::Mouse(w)
+            Task::Mouse(w, _)
                 if self.radio_hz.is_some()
                     && live.mouse.as_ref().is_ok_and(|m| !m.usb && m.settings == w) =>
             {
                 self.radio_hz = Some(w.hz)
             }
-            Task::Onboard => self.radio_hz = None,
-            Task::Sound { draft, old } if self.eq.is_some() => {
+            Task::Onboard(_) => self.radio_hz = None,
+            Task::Preset(settings, _)
+                if self.eq.is_some()
+                    && settings.eq.is_some()
+                    && live.values().hardware.eq == settings.eq =>
+            {
+                self.eq = settings.eq
+            }
+            Task::Sound { draft, old, .. } if self.eq.is_some() => {
                 if let Some(eq) = draft.sound_changes(old).hardware.eq {
                     if live.values().hardware.eq == Some(eq) {
                         self.eq = Some(eq)
@@ -85,7 +92,7 @@ impl Links {
         let mut errors = Vec::new();
         if let (Some(hz), Ok(m)) = (targets.radio_hz, &live.mouse) {
             if m.settings.hz != hz {
-                if let Err(e) = session.apply_radio_rate(hz) {
+                if let Err(e) = session.apply_radio_rate(hz, m.target) {
                     errors.push(e)
                 }
                 live.mouse = mouse::read();
@@ -97,7 +104,8 @@ impl Links {
                     eq: Some(g),
                     ..Default::default()
                 };
-                if let Err(e) = headset::apply(patch) {
+                if let Err(e) = headset::apply(patch, live.headset.as_ref().ok().map(|h| h.target))
+                {
                     errors.push(e)
                 }
                 live.headset = headset::read();
@@ -163,7 +171,7 @@ mod tests {
             eq: Some([6, 4, 1, 6, 8]),
         };
         prefs.after_success(
-            Task::Onboard,
+            Task::Onboard(crate::hidpp::Binding::sample(mouse::RADIO)),
             &Live {
                 devices: Ok(vec![]),
                 mouse: Err(String::new()),

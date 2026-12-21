@@ -8,14 +8,17 @@ mod desktop;
 mod diagnostics;
 mod discovery;
 mod headset;
+mod hero;
 mod hidpp;
+mod lighting;
 mod mouse;
 mod options;
+mod profiles;
 mod startup;
 mod tray;
 mod ui;
 type Res<T> = Result<T, String>;
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Battery {
     pub pct: u8,
     pub charging: bool,
@@ -39,9 +42,12 @@ fn main() {
         match control::Live::read(true).devices {
             Ok(devices) => {
                 print!("{}", discovery::report(&devices));
-                for device in devices {
+                for device in discovery::visible(&devices) {
                     println!("{}  {}", device.category(), device.name);
-                    for peer in device.peers {
+                    for peer in &device.peers {
+                        if peer.name == device.name && peer.battery.is_none() {
+                            continue;
+                        }
                         println!(
                             "  {}  {}",
                             peer.name,
@@ -60,11 +66,30 @@ fn main() {
     if mode.is_some_and(|s| s == "--status") {
         let live = control::Live::read(false);
         println!("{}\n{:#?}", live.tip(), live.values());
-        if let Err(e) = live.mouse {
-            println!("{}: {e}", lang::tr("Мышь", "Mouse"))
+        for target in [
+            live.mouse.as_ref().ok().map(|m| m.target),
+            live.hero().map(|m| m.target),
+            live.headset.as_ref().ok().map(|h| h.target),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Err(message) = target.confirmed(target) {
+                println!("046D:{:04X}   {message}", target.pid)
+            }
         }
-        if let Err(e) = live.headset {
-            println!("{}: {e}", lang::tr("Гарнитура", "Headset"))
+        if live.mouse.is_err()
+            && !live.has_headset()
+            && !live.has_hero()
+            && !live.extras().iter().any(|e| e.lighting.is_some())
+        {
+            println!(
+                "{}",
+                lang::tr(
+                    "Нет доступных устройств. Список HID: --devices",
+                    "No active controls. Use --devices for the HID list"
+                )
+            )
         }
         return;
     }

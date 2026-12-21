@@ -5,3 +5,10 @@
 .vs/
 .idea/
 profiles.json
+slots.json
+reconnect.json
+recovery.json
+language.json
+app.json
+*.tmp
+*.bgra

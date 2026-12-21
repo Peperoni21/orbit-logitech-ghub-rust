@@ -1,3 +1,11 @@
+USB ID Repository, maintained by Stephen J. Gowdy and contributors
+Source https://github.com/usbids/usbids/blob/master/usb.ids
+Version 2026.11.25, blob 1dc8e13f8c5f7279ba0566a4a257b91a08820360
+R HUB extracted and reformatted 451 product rows for Logitech VID 046D on 2026-12-21.
+See data/logitech-usb.tsv and tools/Import-UsbIds.ps1.
+Upstream license https://github.com/usbids/usbids/blob/master/LICENSE
+GNU General Public License version 3. See LICENSE for the full text.
+
 Third-party notices for R HUB · Windows x86_64
 Each dependency is available under its own license terms. The list includes the SPDX expressions from Cargo. Where upstream packages omit copies of dual-license texts, the Apache-2.0 option is used for ecolor, egui, egui-winit, emath, epaint, profiling and constify. The enclosed Boost license also applies to clipboard-win.
 Original crate archives can be retrieved from https://crates.io/crates/NAME/VERSION using the names and versions below. Cargo.lock records the checksums.

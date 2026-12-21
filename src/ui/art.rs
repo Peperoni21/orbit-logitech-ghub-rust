@@ -69,7 +69,7 @@ pub enum Glyph {
     Mouse,
     Headset,
     Devices,
-    Profiles,
+    Keyboard,
     Settings,
     Tray,
     Refresh,
@@ -115,11 +115,14 @@ pub fn symbol(p: &Painter, center: Pos2, icon: Glyph, ink: Color32) {
                 }
             }
         }
-        Glyph::Profiles => {
-            for y in [-5., 0., 5.] {
-                path(&[(-9., y), (0., y + 4.), (9., y)]);
+        Glyph::Keyboard => {
+            rect(-10., -7., 20., 14., 2.);
+            for a in -2..=2 {
+                for b in 0..2 {
+                    p.circle_filled(pt(a as f32 * 3.5, b as f32 * 3.5 - 3.7), 0.94, ink);
+                }
             }
-            path(&[(-9., -5.), (0., -9.), (9., -5.)]);
+            path(&[(-4., 3.4), (4., 3.4)]);
         }
         Glyph::Settings => {
             for (x, y) in [(3., -6.), (-3., 0.), (3., 6.)] {

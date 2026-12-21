@@ -166,6 +166,51 @@ impl Hub {
         }
         if let Some(e) = &self.options_error {
             label(&p, o + vec2(0., 610.), e, 14., AMBER, false);
+        } else if self.prefs.eq.is_some() || self.prefs.radio_hz.is_some() {
+            label(
+                &p,
+                o + vec2(0., 610.),
+                tr("Автовосстановление", "Restore on reconnect"),
+                14.,
+                SOFT,
+                true,
+            );
+            let mut next = self.prefs;
+            let mut x = w;
+            for (enabled, title, is_eq) in [
+                (
+                    next.eq.is_some(),
+                    tr("Забыть EQ", "Disable EQ restore"),
+                    true,
+                ),
+                (
+                    next.radio_hz.is_some(),
+                    tr("Забыть частоту", "Disable Hz restore"),
+                    false,
+                ),
+            ] {
+                if enabled {
+                    x -= 174.;
+                    if button(
+                        ui,
+                        box_at(o, x, 594., 174., 32.),
+                        title,
+                        FILL,
+                        TEXT,
+                        self.pending.is_none(),
+                    ) {
+                        if is_eq {
+                            next.eq = None
+                        } else {
+                            next.radio_hz = None
+                        }
+                    }
+                    x -= 10.;
+                }
+            }
+            if next != self.prefs {
+                self.run(Task::Remember(next))
+            }
         } else {
             label(
                 &p,

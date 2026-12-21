@@ -1,11 +1,17 @@
 //! Read-only HID++ subset. No pairing, notifications, profile or setting changes.
 use super::{clean, Kind};
-use crate::{hidpp::Hidpp, Battery};
+use crate::{
+    hidpp::{Hidpp, Transport},
+    Battery,
+};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct Peer {
     pub slot: u8,
+    pub kind: Kind,
+    pub native: bool,
+    pub light: Option<crate::lighting::Status>,
     pub name: String,
     pub battery: Option<Battery>,
 }
@@ -38,11 +44,35 @@ fn battery(unified: bool, caps: [u8; 16], data: [u8; 16]) -> Option<Battery> {
     Some(Battery { pct, charging })
 }
 
-fn query(link: &mut Hidpp) -> Option<Peer> {
+fn query(
+    link: &mut Hidpp,
+    pid: u16,
+    deadline: Instant,
+    unique: bool,
+    container: Option<windows::core::GUID>,
+) -> Option<Peer> {
     // A name feature lookup also confirms that this address answers HID++ 2.0.
     let f = link.feature(0x0005).ok()?;
+    link.limit(Some(deadline));
     let size = link.call(f, 0, &[]).ok()?[0];
-    let name = read_name(size, |offset| link.call(f, 1, &[offset]).ok())?;
+    let mut name = read_name(size, |offset| link.call(f, 1, &[offset]).ok())?;
+    let kind = match link.call(f, 2, &[]).ok().map(|r| r[0]) {
+        Some(0 | 2) => Kind::Keyboard,
+        Some(3..=5) => Kind::Mouse,
+        _ => super::catalog::infer(&name, &[]),
+    };
+    if matches!(pid, crate::mouse::RADIO | crate::mouse::WIRED) && kind == Kind::Mouse {
+        if let Ok(id) = link.feature(3).and_then(|f| link.call(f, 0, &[])) {
+            if crate::mouse::matches_model(&id) {
+                name = "PRO X SUPERLIGHT 2".into()
+            }
+        }
+    }
+    let light = if unique && kind == Kind::Keyboard {
+        crate::lighting::probe(link, pid, container)
+    } else {
+        None
+    };
     let battery = [(0x1004, true), (0x1000, false)]
         .into_iter()
         .find_map(|(id, unified)| {
@@ -53,14 +83,17 @@ fn query(link: &mut Hidpp) -> Option<Peer> {
         });
     Some(Peer {
         slot: link.addr,
+        native: false,
+        kind,
+        light,
         name,
         battery,
     })
 }
 
-fn targets(kind: Kind, label: &str) -> Option<std::ops::RangeInclusive<u8>> {
-    match (kind, label) {
-        (Kind::Receiver, "LIGHTSPEED" | "Unifying" | "Logi Bolt") => Some(1..=6),
+fn targets(kind: Kind, pid: u16) -> Option<std::ops::RangeInclusive<u8>> {
+    match (kind, super::catalog::receiver(pid)) {
+        (Kind::Receiver, Some(_)) => Some(1..=6),
         (Kind::Mouse | Kind::Keyboard, _) => Some(255..=255),
         _ => None,
     }
@@ -70,11 +103,12 @@ pub fn inspect(
     api: &hidapi::HidApi,
     interface: &hidapi::DeviceInfo,
     kind: Kind,
-    label: &str,
     deadline: Instant,
     skip: Option<u8>,
+    unique: bool,
+    container: Option<windows::core::GUID>,
 ) -> Vec<Peer> {
-    let Some(addresses) = targets(kind, label) else {
+    let Some(addresses) = targets(kind, interface.product_id()) else {
         return vec![];
     };
     if Instant::now() >= deadline {
@@ -94,7 +128,21 @@ pub fn inspect(
             continue;
         }
         link.addr = slot;
-        if let Some(peer) = query(&mut link) {
+        link.limit(Some(deadline.min(
+            Instant::now()
+                + Duration::from_millis(if slot == 255 || skip.is_none() && slot == 1 {
+                    250
+                } else {
+                    100
+                }),
+        )));
+        if let Some(peer) = query(
+            &mut link,
+            interface.product_id(),
+            deadline,
+            unique,
+            container,
+        ) {
             found.push(peer)
         }
     }
@@ -106,11 +154,11 @@ mod tests {
     use super::*;
     #[test]
     fn only_known_hidpp_families() {
-        assert!(targets(Kind::Other, "LIGHTSPEED").is_none());
-        assert!(targets(Kind::Receiver, "Nano").is_none());
-        assert!(targets(Kind::Headset, "G733").is_none());
-        assert_eq!(targets(Kind::Keyboard, "G915"), Some(255..=255));
-        assert_eq!(targets(Kind::Receiver, "Logi Bolt"), Some(1..=6));
+        assert!(targets(Kind::Other, 0xc54d).is_none());
+        assert!(targets(Kind::Receiver, 0xc518).is_none());
+        assert!(targets(Kind::Headset, 0x0ab5).is_none());
+        assert_eq!(targets(Kind::Keyboard, 0xc33e), Some(255..=255));
+        assert_eq!(targets(Kind::Receiver, 0xc548), Some(1..=6));
     }
     #[test]
     fn name_spans_reports_and_utf8_boundaries() {

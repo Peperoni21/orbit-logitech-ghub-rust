@@ -149,6 +149,9 @@ impl ApplicationHandler for App {
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         let Some(d) = self.0.as_mut() else { return };
         let now = Instant::now();
+        if tray::take_refresh() {
+            d.gui.refresh()
+        }
         if tray::take_device_change() {
             d.rescan = Some(now + Duration::from_millis(850));
         }

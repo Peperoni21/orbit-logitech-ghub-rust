@@ -7,7 +7,10 @@ use crate::{
 use egui::*;
 mod art;
 mod devices;
+mod extra;
+mod g403;
 mod hardware;
+mod layout;
 mod library;
 #[cfg(test)]
 mod preview;
@@ -18,9 +21,10 @@ use art::Glyph;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Mouse,
+    Hero,
     Headset,
     Devices,
-    Profiles,
+    Extra(crate::discovery::Key),
     Settings,
 }
 mod panels;
@@ -108,9 +112,17 @@ pub struct Hub {
     tray: Option<Tray>,
     live: Option<Live>,
     draft: Draft,
+    hero_draft: Option<crate::hero::Values>,
     prefs: Preferences,
     recovery: Recovery,
     disconnected: Draft,
+    held_mouse: Option<(crate::hidpp::Binding, crate::mouse::Settings)>,
+    held_hero: Option<(
+        crate::hidpp::Binding,
+        crate::hero::Values,
+        crate::hero::Values,
+    )>,
+    headset_binding: Option<crate::hidpp::Binding>,
     recovery_error: Option<String>,
     pending: Option<Task>,
     split: bool,
@@ -119,14 +131,13 @@ pub struct Hub {
     options: Options,
     options_error: Option<String>,
     login: crate::Res<startup::State>,
-    images: [Option<TextureHandle>; 2],
+    images: [Option<TextureHandle>; 3],
     copied: bool,
-    profiles: Vec<Profile>,
-    name: String,
-    save_error: Option<String>,
+    quick: library::Quick,
+    lights: extra::Drafts,
+    legacy_error: Option<String>,
     message: String,
     warning: bool,
-    confirm: Option<usize>,
 }
 impl Hub {
     pub fn start(ctx: &Context, win: std::sync::Arc<winit::window::Window>) -> Self {
@@ -138,31 +149,36 @@ impl Hub {
         let recovery = Recovery::load();
         let recovery_error = recovery.as_ref().err().cloned();
         let data = load();
-        let save_error = data.as_ref().err().cloned();
+        let legacy_error = data.as_ref().err().cloned();
+        let data = data.unwrap_or_default();
+        let slots = crate::profiles::Library::open(&data, legacy_error.clone());
         Self {
             worker,
             tray,
             live: None,
             draft: Draft::default(),
+            hero_draft: None,
             prefs: Preferences::default(),
             recovery: recovery.unwrap_or_default(),
             disconnected: Draft::default(),
+            held_mouse: None,
+            held_hero: None,
+            headset_binding: None,
             recovery_error,
             pending: Some(Task::Scan),
             split: false,
             eq: false,
-            page: Page::Mouse,
+            page: Page::Devices,
             options: options.unwrap_or_default(),
             options_error,
             login: startup::state(),
-            images: [None, None],
+            images: [None, None, None],
             copied: false,
-            profiles: data.unwrap_or_default(),
-            name: String::new(),
-            save_error,
+            quick: library::Quick::new(slots, data),
+            lights: Default::default(),
+            legacy_error,
             message: String::new(),
             warning: false,
-            confirm: None,
         }
     }
     pub fn has_tray(&self) -> bool {
@@ -172,9 +188,9 @@ impl Hub {
         if self.pending.is_some() {
             return;
         }
-        if !matches!(
+        if matches!(
             task,
-            Task::Scan | Task::Read | Task::Exit | Task::Remember(_)
+            Task::Mouse(..) | Task::Onboard(_) | Task::Sound { .. } | Task::Preset(..)
         ) {
             let live = self.live.as_ref().map(Live::values).unwrap_or_default();
             self.recovery.record(live, task);
@@ -192,8 +208,29 @@ impl Hub {
     fn accept(&mut self, update: Update) {
         self.copied = false;
         self.prefs = update.prefs;
-        let old = self.live.as_ref().map(Live::values).unwrap_or_default();
+        let mut old = self.live.as_ref().map(Live::values).unwrap_or_default();
         let original = update.live.values();
+        if let Some(Ok(m)) = self.live.as_ref().map(|l| &l.mouse) {
+            self.held_mouse = Some((m.target, m.settings))
+        }
+        if let Ok(now) = &update.live.mouse {
+            if let Some((id, before)) = self.held_mouse.take() {
+                if id != now.target {
+                    self.draft.mouse = None;
+                    self.disconnected.mouse = None;
+                } else if old.mouse.is_none() {
+                    old.mouse = Some(before);
+                    self.draft.mouse = self.disconnected.mouse.take();
+                }
+            }
+        }
+        if let Ok(h) = &update.live.headset {
+            if self.headset_binding.is_some_and(|id| id != h.target) {
+                self.draft.hardware = Default::default();
+                self.disconnected.hardware = Default::default();
+            }
+            self.headset_binding = Some(h.target);
+        }
         self.draft = refresh_draft(
             self.draft,
             old,
@@ -202,6 +239,7 @@ impl Hub {
             update.result.is_ok(),
             &mut self.disconnected,
         );
+        self.lights.sync(&update);
         if let Some(s) = self.draft.mouse {
             if s.x != s.y {
                 self.split = true
@@ -212,25 +250,33 @@ impl Hub {
                 }
             }
         }
-        // Show the inventory on first launch even with neither PRO X model.
-        // A subsequent background scan must never open a popup.
-        if self.live.is_none()
-            && self.page == Page::Mouse
-            && original.mouse.is_none()
-            && (update.live.headset.is_ok() || original.audio.output.is_some())
-        {
-            self.page = Page::Headset;
-        }
-        if self.live.is_none()
-            && self.page == Page::Mouse
-            && original == Draft::default()
-            && update
-                .live
-                .devices
-                .as_ref()
-                .is_ok_and(|list| list.iter().any(|d| !d.is_virtual()))
-        {
-            self.page = Page::Devices;
+        let live = &update.live;
+        self.sync_g403(
+            live,
+            matches!(update.task, Task::Hero(..)) && update.result.is_ok(),
+        );
+
+        // Re-select on the first scan or when the selected device disappears.
+        // Leave the user's other pages alone during background refreshes.
+        if match self.page {
+            Page::Mouse => live.mouse.is_err(),
+            Page::Headset => !live.has_headset(),
+            Page::Hero => !live.has_hero(),
+            Page::Devices => self.live.is_none(),
+            Page::Extra(k) => live.extra(k).is_none(),
+            Page::Settings => false,
+        } {
+            self.page = if live.mouse.is_ok() {
+                Page::Mouse
+            } else if live.has_hero() {
+                Page::Hero
+            } else if live.has_headset() {
+                Page::Headset
+            } else if let Some(extra) = live.extras().into_iter().find(|e| e.lighting.is_some()) {
+                Page::Extra(extra.key)
+            } else {
+                Page::Devices
+            };
         }
         let scanning = matches!(update.task, Task::Scan);
         self.live = Some(update.live);
@@ -247,15 +293,23 @@ impl Hub {
             self.message = match update.result {
                 Ok(()) => match update.task {
                     Task::Scan | Task::Read => tr("Данные обновлены", "Devices refreshed").into(),
+                    Task::Light(crate::lighting::Change::Set(..)) => {
+                        tr("Цвет отправлен на клавиатуру", "Colour sent to keyboard").into()
+                    }
+                    Task::Light(crate::lighting::Change::Release(_)) => tr(
+                        "Подсветкой управляет клавиатура",
+                        "Lighting returned to keyboard",
+                    )
+                    .into(),
                     Task::Remember(_) => tr(
                         "Параметры восстановления сохранены",
                         "Restore options saved",
                     )
                     .into(),
-                    Task::Mouse(_) => {
+                    Task::Mouse(..) | Task::Hero(crate::hero::Change::Apply { .. }, _) => {
                         tr("Параметры мыши подтверждены", "Mouse settings confirmed").into()
                     }
-                    Task::Onboard => tr(
+                    Task::Onboard(_) | Task::Hero(crate::hero::Change::Onboard, _) => tr(
                         "Встроенный профиль восстановлен",
                         "Onboard profile restored",
                     )
@@ -265,27 +319,30 @@ impl Hub {
                 Err(e) => tr_format!("{e} · проверьте значения", "{e} · check settings"),
             };
         }
+        self.finish_slot(!self.warning);
         self.pending = None;
     }
 
     fn go(&mut self, page: Page) {
-        self.confirm = None;
+        self.quick.editor = None;
         self.page = page;
         if page == Page::Devices {
             self.copied = false;
-            self.run(Task::Read);
         } else if page == Page::Settings {
             self.login = startup::state();
         }
     }
     fn sidebar(&mut self, ui: &mut Ui, o: Pos2, w: f32, h: f32) {
         let p = ui.painter().clone();
-        p.rect_filled(box_at(o, 0., 0., w, h), 0., SIDE);
+        let compact = h < 620.;
+        let top = if compact { 102. } else { 133. };
+        let row = if compact { 60. } else { 68. };
+        let bottom = if compact { 101. } else { 150. };
         p.vline(o.x + w, o.y..=o.y + h, Stroke::new(1_f32, BORDER));
-        art::logo(&p, o + vec2(27., 29.));
+        art::logo(&p, o + vec2(27., if compact { 17. } else { 29. }));
         label(
             &p,
-            o + vec2(28., 111.),
+            o + vec2(28., top - 22.),
             tr("УСТРОЙСТВА", "DEVICES"),
             12.,
             MUTED,
@@ -294,82 +351,180 @@ impl Hub {
         let live = self.live.as_ref();
         let mouse = live.and_then(|l| l.mouse.as_ref().ok());
         let headset = live.and_then(|l| l.headset.as_ref().ok());
-        let charge = |b: Option<Battery>, connected: bool| {
+        let charge = |b: Option<Battery>| {
             if let Some(b) = b {
                 if b.charging {
                     tr_format!("{}%   Зарядка", "{}%   Charging", b.pct)
                 } else {
                     format!("{}%", b.pct)
                 }
-            } else if connected {
-                tr("Подключено", "Connected").to_string()
-            } else if live.is_some() {
-                tr("Нет связи", "Offline").to_string()
             } else {
-                tr("Поиск…", "Searching…").to_string()
+                tr("Подключено", "Connected").to_string()
             }
         };
         let low = |b: Option<Battery>| b.is_some_and(|b| !b.charging && b.pct <= 20);
-        let row = |y| box_at(o, 12., y, w - 24., 62.);
-        let sub1 = charge(mouse.and_then(|m| m.battery), mouse.is_some());
-        let sub2 = charge(headset.map(|m| m.battery), headset.is_some());
-        let dirty = self
-            .draft
-            .sound_changes(live.map(Live::values).unwrap_or_default())
-            != Draft::default();
-        let edited = self.draft.mouse != live.and_then(|l| l.values().mouse);
-        let menu = [
+        let current = live.map(Live::values).unwrap_or_default();
+        let mouse_battery = mouse.and_then(|m| m.battery);
+        let headset_battery = headset.map(|m| m.battery);
+        let devices = [
             (
                 Page::Mouse,
                 Glyph::Mouse,
                 "SUPERLIGHT 2",
-                Some((sub1.as_str(), low(mouse.and_then(|m| m.battery)))),
-                row(133.),
-                edited,
+                mouse.is_some(),
+                charge(mouse_battery),
+                low(mouse_battery),
+                self.draft.mouse != current.mouse,
+            ),
+            (
+                Page::Hero,
+                Glyph::Mouse,
+                "G403 HERO",
+                live.is_some_and(Live::has_hero),
+                live.and_then(Live::hero).map_or_else(
+                    || "USB".to_owned(),
+                    |d| format!("USB   /   {} DPI", d.current.dpi),
+                ),
+                false,
+                self.hero_dirty(),
             ),
             (
                 Page::Headset,
                 Glyph::Headset,
                 "PRO X 2",
-                Some((sub2.as_str(), low(headset.map(|m| m.battery)))),
-                row(201.),
-                dirty,
+                live.is_some_and(Live::has_headset),
+                if headset.is_none() {
+                    tr("Аудио Windows", "Windows audio").to_owned()
+                } else {
+                    charge(headset_battery)
+                },
+                low(headset_battery),
+                self.draft.sound_changes(current) != Draft::default(),
             ),
+        ];
+        let mut rows: Vec<_> = devices.into_iter().filter(|row| row.3).collect();
+        if let Some(live) = live {
+            for d in live.extras() {
+                let glyph = match d.kind {
+                    crate::discovery::Kind::Keyboard => Glyph::Keyboard,
+                    crate::discovery::Kind::Mouse => Glyph::Mouse,
+                    crate::discovery::Kind::Headset => Glyph::Headset,
+                    _ => Glyph::Devices,
+                };
+                let sub = if d.battery.is_some() {
+                    charge(d.battery)
+                } else if let Some(slot) = d.key.slot.filter(|s| *s != 255) {
+                    format!("{}  /  #{}", d.key.bus, slot)
+                } else {
+                    d.key.bus.to_owned()
+                };
+                let dirty = d.lighting.is_some_and(|s| self.lights.dirty(s));
+                rows.push((
+                    Page::Extra(d.key),
+                    glyph,
+                    d.name,
+                    true,
+                    sub,
+                    low(d.battery),
+                    dirty,
+                ));
+            }
+        }
+        let max_height = ((h - top - bottom - 128.) / row).floor().max(1.) * row;
+        let list_h = (rows.len() as f32 * row).min(max_height);
+        let overflow = rows.len() as f32 * row > max_height;
+        if overflow {
+            right(
+                &p,
+                o + vec2(w - 25., top - 22.),
+                &rows.len().to_string(),
+                12.,
+                SOFT,
+            )
+        }
+        let mut next = None;
+        if !rows.is_empty() {
+            ui.scope_builder(
+                UiBuilder::new().max_rect(box_at(o, 8., top, w - 16., list_h)),
+                |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+                    if overflow {
+                        let scroll = &mut ui.spacing_mut().scroll;
+                        scroll.floating = false;
+                        scroll.bar_width = 4.;
+                        scroll.bar_inner_margin = 1.;
+                        scroll.bar_outer_margin = 0.;
+                    }
+                    ScrollArea::vertical()
+                        .id_salt("device-nav")
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                        )
+                        .max_height(max_height)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for (page, icon, title, _, sub, alert, modified) in rows {
+                                let (area, _) = ui.allocate_exact_size(
+                                    vec2(ui.available_width(), row),
+                                    Sense::hover(),
+                                );
+                                if !ui.is_rect_visible(area) {
+                                    continue;
+                                }
+                                let rect = box_at(area.min, 4., 0., area.width() - 8., row - 6.);
+                                if nav_item(
+                                    ui,
+                                    rect,
+                                    icon,
+                                    title,
+                                    Some((&sub, alert)),
+                                    self.page == page,
+                                ) {
+                                    next = Some(page)
+                                }
+                                if modified {
+                                    ui.painter().circle_filled(
+                                        rect.right_center() - vec2(13., 0.),
+                                        3.5,
+                                        ACCENT,
+                                    );
+                                }
+                            }
+                        });
+                },
+            );
+        }
+        let y = top + list_h;
+        line(&p, o + vec2(24., 0.), w - 48., y + 63.);
+        for (page, icon, title, offset) in [
             (
                 Page::Devices,
                 Glyph::Devices,
                 tr("Все устройства", "All devices"),
-                None,
-                box_at(o, 12., 276., w - 24., 44.),
-                false,
-            ),
-            (
-                Page::Profiles,
-                Glyph::Profiles,
-                tr("Профили", "Profiles"),
-                None,
-                box_at(o, 12., 350., w - 24., 44.),
-                false,
+                5.,
             ),
             (
                 Page::Settings,
                 Glyph::Settings,
                 tr("Настройки", "Settings"),
-                None,
-                box_at(o, 12., 397., w - 24., 44.),
-                false,
+                76.,
             ),
-        ];
-        line(&p, o + vec2(24., 0.), w - 48., 335.);
-        for (page, icon, title, sub, rect, modified) in menu {
-            if nav_item(ui, rect, icon, title, sub, self.page == page) {
-                self.go(page)
-            }
-            if modified {
-                p.circle_filled(rect.right_center() - vec2(13., 0.), 3.5, ACCENT);
+        ] {
+            if nav_item(
+                ui,
+                box_at(o, 12., y + offset, w - 24., 44.),
+                icon,
+                title,
+                None,
+                self.page == page,
+            ) {
+                next = Some(page)
             }
         }
-        let refresh = box_at(o, 12., h - 150., w - 24., 42.);
+        if let Some(page) = next {
+            self.go(page)
+        }
+        let refresh = box_at(o, 12., h - bottom, w - 24., 42.);
         if nav_item(
             ui,
             refresh,
@@ -384,7 +539,7 @@ impl Hub {
         if self.has_tray()
             && nav_item(
                 ui,
-                box_at(o, 12., h - 105., w - 24., 42.),
+                box_at(o, 12., h - bottom + 45., w - 24., 42.),
                 Glyph::Tray,
                 tr("В трей", "Hide to tray"),
                 None,
@@ -393,6 +548,9 @@ impl Hub {
             && !self.hide()
         {
             self.feedback(Err(tr("Трей недоступен", "Tray unavailable").into()), "");
+        }
+        if compact {
+            return;
         }
         line(&p, o + vec2(24., 0.), w - 48., h - 51.);
         label(
@@ -410,14 +568,10 @@ impl Hub {
     pub fn close_to_tray(&self) -> bool {
         self.options.close_to_tray && self.hide()
     }
-    fn refresh(&mut self) {
-        self.run(if self.page == Page::Devices {
-            Task::Read
-        } else {
-            Task::Scan
-        });
+    pub fn refresh(&mut self) {
+        self.run(Task::Read);
     }
-    fn device(&mut self, ui: &mut Ui, o: Pos2, w: f32, h: f32) {
+    fn device(&mut self, ui: &mut Ui, o: Pos2, w: f32) {
         let is_mouse = self.page == Page::Mouse;
         let old = self.live.as_ref().map(Live::values).unwrap_or_default();
         let mouse = self.live.as_ref().and_then(|l| l.mouse.as_ref().ok());
@@ -459,10 +613,10 @@ impl Hub {
         let view = &mut self.images[usize::from(!is_mouse)];
         let image = view.get_or_insert_with(|| hardware::texture(ui.ctx(), is_mouse));
         hardware::draw(&p, o + vec2(w - 127., 94.), image, online);
-        label(&p, o + vec2(0., 39.), label_type, 12., MUTED, true);
+        label(&p, o + vec2(0., 26.), label_type, 12., MUTED, true);
         label(
             &p,
-            o + vec2(-1., 80.),
+            o + vec2(-1., 61.),
             title,
             if w < 640. { 29. } else { 33. },
             TEXT,
@@ -470,18 +624,18 @@ impl Hub {
         );
         art::symbol(
             &p,
-            o + vec2(8., 128.),
+            o + vec2(8., 101.),
             Glyph::Signal,
             if online { OK } else { MUTED },
         );
-        label(&p, o + vec2(27., 127.), transport, 14., SOFT, true);
+        label(&p, o + vec2(27., 100.), transport, 14., SOFT, true);
         if let Some(b) = battery {
             p.vline(
                 o.x + 151.,
-                o.y + 119. ..=o.y + 137.,
+                o.y + 92. ..=o.y + 110.,
                 Stroke::new(1_f32, RAIL),
             );
-            art::battery(&p, o + vec2(173., 128.), b);
+            art::battery(&p, o + vec2(173., 101.), b);
         }
         line(&p, o, w, 187.);
         let a = o + vec2(0., 211.);
@@ -530,8 +684,14 @@ impl Hub {
             self.message.clear();
         }
         if onboard {
-            self.run(Task::Onboard)
+            if let Some(Ok(m)) = self.live.as_ref().map(|l| &l.mouse) {
+                self.run(Task::Onboard(m.target))
+            }
         }
+    }
+    fn device_actions(&mut self, ui: &mut Ui, o: Pos2, w: f32, h: f32) {
+        let is_mouse = self.page == Page::Mouse;
+        let old = self.live.as_ref().map(Live::values).unwrap_or_default();
         let dirty = if is_mouse {
             old.mouse != self.draft.mouse
         } else {
@@ -572,11 +732,18 @@ impl Hub {
             ready,
         ) {
             if is_mouse {
-                if let Some(d) = self.draft.mouse {
-                    self.run(Task::Mouse(d))
+                if let (Some(d), Some(Ok(m))) =
+                    (self.draft.mouse, self.live.as_ref().map(|l| &l.mouse))
+                {
+                    self.run(Task::Mouse(d, m.target))
                 }
             } else {
                 self.run(Task::Sound {
+                    target: self
+                        .live
+                        .as_ref()
+                        .and_then(|l| l.headset.as_ref().ok())
+                        .map(|h| h.target),
                     draft: self.draft,
                     old,
                 })
@@ -589,7 +756,13 @@ impl Hub {
     }
     fn status(&self, ui: &mut Ui, o: Pos2, w: f32, h: f32) {
         let pending = self.pending.is_some();
-        let dirty = self.draft != self.live.as_ref().map(Live::values).unwrap_or_default();
+        let dirty = self.live.as_ref().is_some_and(|l| {
+            l.extras()
+                .iter()
+                .filter_map(|e| e.lighting)
+                .any(|s| self.lights.dirty(s))
+        }) || self.hero_dirty()
+            || self.draft != self.live.as_ref().map(Live::values).unwrap_or_default();
         let (msg, color) = match self.pending {
             Some(Task::Scan | Task::Read) => {
                 (tr("Читаю данные устройств…", "Reading devices…"), SOFT)
@@ -613,7 +786,7 @@ impl Hub {
         } else {
             art::symbol(p, pos, Glyph::Check, OK);
         }
-        let available = if matches!(self.page, Page::Headset | Page::Mouse) {
+        let available = if self.model().is_some() || self.page == Page::Headset {
             w - if dirty { 324. } else { 180. }
         } else {
             w
@@ -642,30 +815,8 @@ impl Hub {
         if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::F5)) {
             self.refresh()
         }
-        CentralPanel::default()
-            .frame(Frame::NONE.fill(BG))
-            .show(ctx, |ui| {
-                let height = ui.available_height().max(708.);
-                ScrollArea::both()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let width = ui.available_width().max(852.);
-                        let (area, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-                        let sidebar = if width < 940. { 204. } else { 224. };
-                        self.sidebar(ui, area.min, sidebar, height);
-                        let free = width - sidebar;
-                        let w = (free - if width < 940. { 52. } else { 80. }).min(900.);
-                        let o = area.min + vec2(sidebar + (free - w) / 2., 0.);
-                        let h = height.min(820.);
-                        match self.page {
-                            Page::Mouse | Page::Headset => self.device(ui, o, w, h),
-                            Page::Devices => self.devices(ui, o, w, h),
-                            Page::Profiles => self.profiles(ui, o, w, h),
-                            Page::Settings => self.settings(ui, o, w, h),
-                        }
-                        self.status(ui, o, w, h);
-                    });
-            });
+        self.workspace(ctx);
+        self.profile_editor(ctx);
     }
     pub fn connection_changed(&self) {
         let _ = self.worker.tx.send(Task::Scan);
@@ -692,11 +843,28 @@ fn refresh_draft(
 ) -> Draft {
     let mut keep = draft.sound_changes(old);
     if draft.mouse != old.mouse {
-        keep.mouse = draft.mouse
+        keep.mouse = draft.mouse.map(|mut edit| {
+            if let (Some(prior), Some(now)) = (old.mouse, original.mouse) {
+                if edit.x == prior.x {
+                    edit.x = now.x
+                }
+                if edit.y == prior.y {
+                    edit.y = now.y
+                }
+                if edit.hz == prior.hz {
+                    edit.hz = now.hz
+                }
+                if edit.lift == prior.lift {
+                    edit.lift = now.lift
+                }
+            }
+            edit
+        })
     }
     match task {
         _ if !success => {}
-        Task::Mouse(_) | Task::Onboard => keep.mouse = None,
+        Task::Mouse(..) | Task::Onboard(_) => keep.mouse = None,
+        Task::Preset(..) => keep.hardware = Default::default(),
         Task::Sound { .. } => {
             keep = Draft {
                 mouse: keep.mouse,
@@ -750,8 +918,15 @@ fn rejected_changes_remain_editable() {
     draft.hardware.eq = Some([5, 4, 1, 6, 8]);
     draft.mouse.as_mut().unwrap().hz = 2000;
     for task in [
-        Task::Sound { draft, old },
-        Task::Mouse(draft.mouse.unwrap()),
+        Task::Sound {
+            draft,
+            old,
+            target: None,
+        },
+        Task::Mouse(
+            draft.mouse.unwrap(),
+            crate::hidpp::Binding::sample(crate::mouse::RADIO),
+        ),
     ] {
         assert_eq!(
             refresh_draft(draft, old, old, task, false, &mut Draft::default()),

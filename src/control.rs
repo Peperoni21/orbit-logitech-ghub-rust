@@ -1,5 +1,5 @@
-use crate::lang::tr;
 use crate::{audio, headset, mouse, tray::Tray, Battery, Res};
+use crate::{hidpp::Binding, lang::tr};
 mod reconnect;
 pub use reconnect::Preferences;
 use serde::{Deserialize, Serialize};
@@ -20,18 +20,27 @@ pub struct Live {
 impl Live {
     pub fn read(all_slots: bool) -> Self {
         let audio = audio::read();
-        // One Windows HID enumeration per refresh for both drivers and the inventory.
+        // One Windows HID enumeration per refresh for all drivers and the inventory.
         let api = hidapi::HidApi::new().map_err(|e| e.to_string());
         let headset = api
             .as_ref()
             .map_err(Clone::clone)
             .and_then(headset::read_from);
-        let mouse = api
+        let mut mouse = api
             .as_ref()
             .map_err(Clone::clone)
             .and_then(mouse::read_from);
         let devices = api.map(|api| {
-            crate::discovery::scan(&api, mouse.as_ref().ok(), headset.as_ref().ok(), all_slots)
+            let mut list =
+                crate::discovery::scan(&api, mouse.as_ref().ok(), headset.as_ref().ok(), all_slots);
+            if mouse.is_err() {
+                if let Some(now) =
+                    crate::discovery::retry_mouse(&mut list, || mouse::read_from(&api))
+                {
+                    mouse = Ok(now)
+                }
+            }
+            list
         });
         Self {
             devices,
@@ -40,10 +49,68 @@ impl Live {
             mouse,
         }
     }
+    // A profile click should not wait for sleeping devices on unrelated receivers.
+    // Always use fresh driver reads for the selected endpoint. A disconnect,
+    // error or identity change falls back to a complete scan.
+    fn after_action(mut self, task: Task) -> Option<Self> {
+        let devices = self.devices.as_mut().ok()?;
+        match task {
+            Task::Mouse(_, t) | Task::Onboard(t) => {
+                let now = mouse::read().ok()?;
+                t.confirmed(now.target).ok()?;
+                let peer = devices
+                    .iter_mut()
+                    .filter(|d| d.pid == t.pid && d.bus == "USB")
+                    .flat_map(|d| &mut d.peers)
+                    .find(|p| p.native && p.slot == t.slot)?;
+                peer.battery = now.battery;
+                self.mouse = Ok(now);
+            }
+            Task::Hero(_, t) => {
+                let api = hidapi::HidApi::new().ok()?;
+                let now = crate::hero::read(&api).ok()?;
+                t.confirmed(now.target).ok()?;
+                devices.iter_mut().find(|d| d.is_hero())?.hero = Some(Ok(now));
+            }
+            Task::Preset(_, t)
+            | Task::Sound {
+                target: Some(t), ..
+            } => {
+                let now = headset::read().ok()?;
+                t.confirmed(now.target).ok()?;
+                let peer = devices
+                    .iter_mut()
+                    .filter(|d| d.pid == t.pid && d.bus == "USB")
+                    .flat_map(|d| &mut d.peers)
+                    .find(|p| p.native)?;
+                peer.battery = Some(now.battery);
+                self.headset = Ok(now);
+                self.audio = audio::read();
+            }
+            Task::Sound { target: None, .. } => self.audio = audio::read(),
+            Task::Light(
+                crate::lighting::Change::Set(t, _) | crate::lighting::Change::Release(t),
+            ) => {
+                let current = devices
+                    .iter_mut()
+                    .flat_map(|d| &mut d.peers)
+                    .filter_map(|p| p.light.as_mut())
+                    .find(|s| s.target == t)?;
+                *current = crate::lighting::read(t).ok()?;
+            }
+            Task::Remember(_) => {}
+            Task::Read | Task::Scan | Task::Exit => return None,
+        }
+        Some(self)
+    }
     pub fn values(&self) -> Draft {
         Draft {
             mouse: self.mouse.as_ref().ok().map(|m| m.settings),
-            audio: self.audio,
+            audio: if self.has_headset() {
+                self.audio
+            } else {
+                Default::default()
+            },
             hardware: self
                 .headset
                 .as_ref()
@@ -51,16 +118,95 @@ impl Live {
                 .unwrap_or_default(),
         }
     }
+    pub fn extra(&self, key: crate::discovery::Key) -> Option<crate::discovery::Extra<'_>> {
+        self.extras().into_iter().find(|e| e.key == key)
+    }
+    pub fn extras(&self) -> Vec<crate::discovery::Extra<'_>> {
+        let Ok(list) = &self.devices else {
+            return Vec::new();
+        };
+        crate::discovery::extras(list)
+            .into_iter()
+            .filter(|e| {
+                !(e.key.bus == "USB" && e.key.pid == headset::RECEIVER && self.has_headset())
+            })
+            .collect()
+    }
+    pub fn hero(&self) -> Option<&crate::hero::State> {
+        self.devices
+            .as_ref()
+            .ok()?
+            .iter()
+            .find_map(|d| d.hero.as_ref()?.as_ref().ok())
+    }
+    pub fn has_hero(&self) -> bool {
+        self.devices
+            .as_ref()
+            .is_ok_and(|list| list.iter().any(|d| d.is_hero()))
+    }
+    pub fn has_headset(&self) -> bool {
+        self.headset.is_ok()
+            || (self.audio != audio::Audio::default()
+                && self.devices.as_ref().is_ok_and(|list| {
+                    list.iter()
+                        .any(|d| d.pid == headset::RECEIVER && d.bus == "USB")
+                }))
+    }
     pub fn tip(&self) -> String {
         let pct = |b: Option<Battery>| {
             b.map(|b| format!("{}%{}", b.pct, if b.charging { " +" } else { "" }))
                 .unwrap_or(tr("нет связи", "offline").into())
         };
-        format!(
-            "R HUB\nSUPERLIGHT 2    {}\nPRO X 2    {}",
-            pct(self.mouse.as_ref().ok().and_then(|m| m.battery)),
-            pct(self.headset.as_ref().ok().map(|h| h.battery))
-        )
+        let mut lines = vec!["R HUB".to_owned()];
+        if let Ok(m) = &self.mouse {
+            lines.push(format!(
+                "SUPERLIGHT 2    {}",
+                if m.usb && m.battery.is_none() {
+                    "USB".into()
+                } else {
+                    pct(m.battery)
+                }
+            ));
+        }
+        if let Ok(h) = &self.headset {
+            lines.push(format!("PRO X 2    {}", pct(Some(h.battery))))
+        }
+        if self.has_hero() {
+            let status = self.hero().map_or_else(
+                || tr("Обнаружено", "Detected").to_owned(),
+                |s| {
+                    format!(
+                        "{} DPI{}",
+                        s.current.dpi,
+                        s.current
+                            .hz
+                            .map(|hz| format!("  {hz} Hz"))
+                            .unwrap_or_default()
+                    )
+                },
+            );
+            lines.push(format!("G403 HERO    USB    {status}"));
+        }
+        if self.has_headset() && self.headset.is_err() {
+            lines.push("PRO X 2    Windows Audio".into())
+        }
+        for e in self.extras() {
+            let status = e
+                .battery
+                .map(|b| pct(Some(b)))
+                .unwrap_or_else(|| e.key.bus.to_owned());
+            let label = match e.kind {
+                crate::discovery::Kind::Mouse => tr("Мышь", "Mouse"),
+                crate::discovery::Kind::Keyboard => tr("Клавиатура", "Keyboard"),
+                _ => "",
+            };
+            lines.push(
+                format!("{label}    {}    {status}", e.name)
+                    .trim_start()
+                    .to_owned(),
+            )
+        }
+        lines.join("\n")
     }
 }
 
@@ -135,9 +281,9 @@ impl Draft {
         self.hardware.tone = new.hardware.tone.or(self.hardware.tone);
         self.hardware.noise = new.hardware.noise.or(self.hardware.noise);
     }
-    fn apply_sound(self, live: Self) -> Res<()> {
+    fn apply_sound(self, live: Self, target: Option<Binding>) -> Res<()> {
         let patch = self.sound_changes(live);
-        headset::apply(patch.hardware)?;
+        headset::apply(patch.hardware, target)?;
         if let (Some(a), Some(b)) = (live.audio.output, patch.audio.output) {
             audio::apply(false, a, b)?
         }
@@ -186,16 +332,19 @@ pub fn load() -> Res<Vec<Profile>> {
         .into()
     })
 }
-pub fn save(profiles: &[Profile]) -> Res<()> {
-    store(config()?, profiles)
-}
 pub(crate) fn store<T: Serialize + ?Sized>(path: PathBuf, profiles: &T) -> Res<()> {
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("tmp");
     let bytes = serde_json::to_vec_pretty(profiles).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, bytes)
-        .and_then(|_| std::fs::rename(tmp, path))
-        .map_err(|e| e.to_string())
+    let write = || -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, &path)
+    };
+    write().map_err(|e| e.to_string())
 }
 
 /// Local, opt-in recovery. Only include the device that the user applied.
@@ -221,14 +370,24 @@ impl Recovery {
     }
     pub fn record(&mut self, old: Draft, task: Task) {
         match task {
-            Task::Mouse(want) => {
+            Task::Mouse(want, _) => {
                 self.before.mouse = old.mouse;
                 self.requested.mouse = Some(want)
             }
-            Task::Onboard => {
+            Task::Onboard(_) => {
                 self.before.mouse = old.mouse;
             }
-            Task::Sound { draft, old } => {
+            Task::Preset(settings, _) => {
+                self.before.merge_available(Draft {
+                    hardware: old.hardware,
+                    ..Default::default()
+                });
+                self.requested.merge_available(Draft {
+                    hardware: settings,
+                    ..Default::default()
+                });
+            }
+            Task::Sound { draft, old, .. } => {
                 let mut from = old;
                 from.mouse = None;
                 let mut to = draft;
@@ -249,10 +408,59 @@ pub enum Task {
     // A full read-only inventory scan never applies reconnect settings.
     Read,
     Remember(Preferences),
-    Mouse(mouse::Settings),
-    Onboard,
-    Sound { draft: Draft, old: Draft },
+    Mouse(mouse::Settings, Binding),
+    Hero(crate::hero::Change, Binding),
+    Light(crate::lighting::Change),
+    Onboard(Binding),
+    Preset(headset::Settings, Binding),
+    Sound {
+        draft: Draft,
+        old: Draft,
+        target: Option<Binding>,
+    },
     Exit,
+}
+impl Task {
+    // Successful I/O alone does not mean the requested profile survived a
+    // mode switch, another controller or a reconnect while refreshing.
+    pub(crate) fn verify(self, live: &Live) -> Res<()> {
+        let confirmed = match self {
+            Self::Mouse(want, t) => live
+                .mouse
+                .as_ref()
+                .is_ok_and(|m| m.target == t && m.settings == want),
+            Self::Onboard(t) => live
+                .mouse
+                .as_ref()
+                .is_ok_and(|m| m.target == t && m.onboard),
+            Self::Hero(change, t) => live.hero().is_some_and(|m| {
+                m.target == t
+                    && match change {
+                        crate::hero::Change::Apply { want, .. } => m.current == want,
+                        crate::hero::Change::Onboard => m.onboard,
+                    }
+            }),
+            Self::Preset(want, t) => live
+                .headset
+                .as_ref()
+                .is_ok_and(|h| h.target == t && want.matches(h.settings)),
+            Self::Light(crate::lighting::Change::Set(t, v)) => live
+                .extras()
+                .iter()
+                .filter_map(|e| e.lighting)
+                .any(|s| s.target == t && s.last == Some(v) && s.ours),
+            _ => true,
+        };
+        if confirmed {
+            Ok(())
+        } else {
+            Err(tr(
+                "Не удалось подтвердить настройки. Нажмите F5",
+                "Settings could not be verified. Press F5",
+            )
+            .into())
+        }
+    }
 }
 pub struct Update {
     pub prefs: Preferences,
@@ -275,7 +483,9 @@ impl Worker {
             .spawn(move || {
                 let mut alerts = crate::options::Alerts::default();
                 let mut connected = None;
+                let mut snapshot: Option<Live> = None;
                 let mut session = mouse::Session::default();
+                let mut lights = crate::lighting::Session::default();
                 let mut links = reconnect::Links::default();
                 let initial = Preferences::load();
                 let mut startup_error = initial.as_ref().err().cloned();
@@ -287,9 +497,11 @@ impl Worker {
                         Ok(task) => task,
                     };
                     let label = match task {
-                        Task::Mouse(_) => "mouse: apply",
-                        Task::Sound { .. } => "sound: apply",
-                        Task::Onboard => "mouse: onboard",
+                        Task::Mouse(..) => "mouse: apply",
+                        Task::Light(_) => "keyboard: lighting",
+                        Task::Hero(..) => "g403: apply",
+                        Task::Sound { .. } | Task::Preset(..) => "sound: apply",
+                        Task::Onboard(_) => "mouse: onboard",
                         Task::Remember(_) => "reconnect: preferences",
                         Task::Scan => "devices: scan",
                         Task::Read => "devices: inventory",
@@ -301,20 +513,32 @@ impl Worker {
                     // A failed driver call must never be retried as a second write.
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let mut result = match task {
-                            Task::Scan | Task::Read => Ok(()),
+                            Task::Scan => lights.release_if_idle(),
+                            Task::Read => Ok(()),
                             Task::Remember(new) => new.save().map(|()| prefs = new),
-                            Task::Mouse(w) => session.apply(w),
-                            Task::Onboard => session.restore(),
-                            Task::Sound { draft, old } => draft.apply_sound(old),
+                            Task::Mouse(w, t) => session.apply(w, t),
+                            Task::Light(change) => lights.apply(change),
+                            Task::Hero(change, t) => crate::hero::apply(change, t),
+                            Task::Onboard(t) => session.restore(t),
+                            Task::Sound { draft, old, target } => draft.apply_sound(old, target),
+                            Task::Preset(w, t) => headset::apply(w, Some(t)),
                             Task::Exit => unreachable!(),
                         };
-                        let mut live = Live::read(matches!(task, Task::Read));
+                        let mut live = snapshot
+                            .take()
+                            .filter(|_| result.is_ok())
+                            .and_then(|last| last.after_action(task))
+                            .unwrap_or_else(|| Live::read(matches!(task, Task::Read)));
+                        if let Ok(devices) = &mut live.devices {
+                            result = result.and(lights.reconcile_scan(devices));
+                        }
+                        result = result.and_then(|_| task.verify(&live));
                         if matches!(task, Task::Scan) {
-                            result = if let Some(e) = startup_error.take() {
+                            result = result.and(if let Some(e) = startup_error.take() {
                                 Err(e)
                             } else {
                                 links.restore(prefs, &mut live, &mut session)
-                            };
+                            });
                         } else if result.is_ok() {
                             let previous = prefs;
                             prefs.after_success(task, &live);
@@ -342,11 +566,12 @@ impl Worker {
                         };
                         (failed, Err(error))
                     });
-                    let status = (live.mouse.is_ok(), live.headset.is_ok());
+                    snapshot = Some(live.clone());
+                    let status = (live.mouse.is_ok(), live.headset.is_ok(), live.has_hero());
                     if connected != Some(status) {
                         crate::diagnostics::event(&format!(
-                            "devices: mouse={} headset={}",
-                            status.0, status.1
+                            "devices: superlight={} headset={} g403={}",
+                            status.0, status.1, status.2
                         ));
                         connected = Some(status)
                     }
@@ -387,8 +612,8 @@ impl Worker {
                     drop(slot);
                     window.request_redraw();
                 }
-                // Exiting should never send a mode change to the mouse.
-                Ok(())
+                // Hand back only keyboard lighting that this process explicitly claimed.
+                lights.stop()
             })
             .expect("device thread creation failed");
         let _ = tx.send(Task::Scan);
@@ -491,10 +716,17 @@ fn separate_recovery_for_both_panels() {
     let mut edits = previous;
     edits.hardware.eq = Some([5, 4, 1, 6, 8]);
     let mut backup = Recovery::default();
-    backup.record(previous, Task::Mouse(mouse::Settings { hz: 2000, ..m }));
+    backup.record(
+        previous,
+        Task::Mouse(
+            mouse::Settings { hz: 2000, ..m },
+            Binding::sample(mouse::RADIO),
+        ),
+    );
     backup.record(
         previous,
         Task::Sound {
+            target: None,
             draft: edits,
             old: previous,
         },

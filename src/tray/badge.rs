@@ -6,18 +6,21 @@ use windows::core::w;
 use windows::Win32::{Graphics::Gdi::*, System::Registry::*, UI::WindowsAndMessaging::*};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
+    App,
     Mouse,
     Headset,
 }
 impl Kind {
     pub fn id(self) -> u32 {
         match self {
+            Self::App => 3,
             Self::Mouse => 1,
             Self::Headset => 2,
         }
     }
     pub fn tip(self, b: Option<Battery>) -> String {
         let title = match self {
+            Self::App => return "R HUB".to_owned(),
             Self::Mouse => "PRO X SUPERLIGHT 2",
             Self::Headset => "PRO X 2 LIGHTSPEED",
         };
@@ -56,6 +59,7 @@ fn light_taskbar() -> bool {
 fn symbol(k: Kind, x: f32, y: f32) -> bool {
     let (x, y) = (x - 8., y - 4.6);
     match k {
+        Kind::App => false,
         Kind::Mouse => {
             // Tilted shell, divided buttons, dark scroll wheel.
             let (u, v) = (0.89 * x + 0.456 * y, -0.456 * x + 0.89 * y);
@@ -122,6 +126,15 @@ fn rgb(light: bool, kind: Kind, b: Option<Battery>) -> [u8; 3] {
     }
 }
 pub fn pixels(kind: Kind, b: Option<Battery>, sz: usize, light: bool) -> Vec<u32> {
+    if kind == Kind::App {
+        let scale = |n: usize| (n as f32 + 0.5) * 64. / sz as f32 - 0.5;
+        return (0..sz * sz)
+            .map(|i| {
+                let [r, g, b, a] = crate::brand::pixel(scale(i % sz), scale(i / sz));
+                u32::from_be_bytes([a, r, g, b])
+            })
+            .collect();
+    }
     let [red, green, blue] = rgb(light, kind, b);
     let mut out = vec![0u32; sz * sz];
     let glyphs = digits(b.map(|t| t.pct));
